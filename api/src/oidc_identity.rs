@@ -335,12 +335,14 @@ pub(crate) mod test_issuer {
         }
 
         pub fn token(&self, custom: Value, nonce: &str, issuer: &str, audience: &str) -> String {
-            let map = custom.as_object().cloned().unwrap_or_default();
+            let mut map = custom.as_object().cloned().unwrap_or_default();
+            // `sub` is a registered claim: set below, never twice.
+            let subject = map.remove("sub");
             let mut claims = Claims::with_custom_claims(map, JwtDuration::from_mins(5))
                 .with_issuer(issuer)
                 .with_audience(audience)
                 .with_nonce(sha256_hex(nonce));
-            if let Some(sub) = custom.get("sub").and_then(Value::as_str) {
+            if let Some(sub) = subject.as_ref().and_then(Value::as_str) {
                 claims = claims.with_subject(sub);
             }
             self.key.sign(claims).unwrap()
