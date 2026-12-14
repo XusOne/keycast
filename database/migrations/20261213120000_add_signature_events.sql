@@ -40,3 +40,9 @@ $$ LANGUAGE plpgsql;
 CREATE TRIGGER signature_events_append_only
     BEFORE UPDATE OR DELETE ON signature_events
     FOR EACH ROW EXECUTE FUNCTION signature_events_append_only();
+
+-- Support may read the audit: it holds no secret, content or token.
+GRANT SELECT (
+    id, created_at, tenant_id, user_pubkey, authorization_id, is_oauth, transport, method,
+    kind, event_id, relay, group_id, outcome, reason, request_id
+) ON public.signature_events TO support_reader;
