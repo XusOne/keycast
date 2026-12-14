@@ -17,6 +17,7 @@ use keycast_core::metrics::METRICS;
 use keycast_core::repositories::{
     OAuthAuthorizationRepository, PersonalKeysRepository, PolicyRepository, UserRepository,
 };
+use keycast_core::signature_audit;
 use keycast_core::signing_session::{parse_cache_key, CacheKey, SigningSession};
 use keycast_core::traits::CustomPermission;
 use nostr_sdk::{Event, JsonUtil, Keys, PublicKey, UnsignedEvent};
@@ -259,9 +260,29 @@ async fn nostr_rpc_inner(
                 enforce_minor_dm_sign(&handler, &unsigned_event)?;
             }
 
+            let audit_event = signature_audit::enabled().then(|| unsigned_event.clone());
+
             // Handler validates expiration, revocation, and permissions (all cached)
-            let signed =
-                observe_handler_operation(&req.method, handler.sign_event(unsigned_event)).await?;
+            let result =
+                observe_handler_operation(&req.method, handler.sign_event(unsigned_event)).await;
+            let signed = match (audit_event, result) {
+                (None, result) => result?,
+                (Some(event), result) => {
+                    let request_id = headers
+                        .get("x-request-id")
+                        .and_then(|value| value.to_str().ok());
+                    let user_pubkey = handler.user_pubkey_hex();
+                    let signer = signature_audit::Signer {
+                        tenant_id,
+                        user_pubkey: &user_pubkey,
+                        authorization_id: handler.authorization_id(),
+                        is_oauth: handler.is_oauth(),
+                        transport: signature_audit::Transport::Http,
+                        request_id,
+                    };
+                    record_http_signature(pool, &signer, &event, result).await?
+                }
+            };
 
             tracing::info!(
                 "RPC: Signed event {} kind={}",
@@ -510,6 +531,37 @@ fn http_rpc_outcome(response: &Result<Json<NostrRpcResponse>, RpcError>) -> &'st
         Err(RpcError::Timeout(_)) => "timeout",
         Err(RpcError::Internal(_)) => "server_error",
     }
+}
+
+/// Record a `sign_event` attempt (signed, or refused by authorization or policy) before
+/// answering. A signature the audit could not record is not handed out.
+async fn record_http_signature(
+    pool: &sqlx::PgPool,
+    signer: &signature_audit::Signer<'_>,
+    event: &nostr_sdk::UnsignedEvent,
+    result: Result<nostr_sdk::Event, HandlerError>,
+) -> Result<nostr_sdk::Event, RpcError> {
+    let outcome = match &result {
+        Ok(signed) => signature_audit::Outcome::Signed {
+            event_id: signed.id.to_hex(),
+        },
+        Err(HandlerError::AuthorizationInvalid) => signature_audit::Outcome::Refused {
+            reason: "authorization_invalid",
+        },
+        Err(HandlerError::PermissionDenied) => signature_audit::Outcome::Refused {
+            reason: "permission_denied",
+        },
+        // Malformed requests and internal failures sign nothing and are not policy decisions.
+        Err(_) => return result.map_err(RpcError::from),
+    };
+    let row = signature_audit::SignatureEvent::for_event(signer, event, outcome);
+    if let Err(error) = signature_audit::record(pool, &row).await {
+        tracing::error!(error = %error, "signature audit write failed; withholding the answer");
+        return Err(RpcError::Internal(
+            "signature audit unavailable".to_string(),
+        ));
+    }
+    result.map_err(RpcError::from)
 }
 
 async fn observe_handler_operation<T>(

@@ -24,6 +24,7 @@ pub mod request_bounds;
 pub mod retention;
 pub mod secret_pool;
 pub mod secret_types;
+pub mod signature_audit;
 pub mod signing_handler;
 pub mod signing_session;
 pub mod social_login;

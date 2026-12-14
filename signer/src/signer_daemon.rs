@@ -2295,32 +2295,42 @@ impl SigningHandler for Nip46Handler {
             self.authorization_id
         );
 
-        self.ensure_authorization_active()?;
-        self.validate_group_authorization().await?;
+        let attempt: SignerResult<Event> = async {
+            self.ensure_authorization_active()?;
+            self.validate_group_authorization().await?;
 
-        // Check account status, minor DM gate, and policy permissions before signing
-        self.check_user_sign_gates(&unsigned_event).await?;
-        self.validate_permissions_for_sign(&unsigned_event).await?;
-        // Recheck after the awaits: clock-derived expiry can fall due mid-request.
-        self.ensure_authorization_active()?;
-        let group = self.validate_group_authorization().await?;
+            // Check account status, minor DM gate, and policy permissions before signing
+            self.check_user_sign_gates(&unsigned_event).await?;
+            self.validate_permissions_for_sign(&unsigned_event).await?;
+            // Recheck after the awaits: clock-derived expiry can fall due mid-request.
+            self.ensure_authorization_active()?;
+            let group = self.validate_group_authorization().await?;
 
-        // Canonicalize the pubkey to match the signer keys, matching SigningSession::sign_event behavior.
-        // This prevents producing an event where event.pubkey disagrees with the keypair that signed it.
-        let signer_pubkey = self.user_keys.public_key();
-        canonicalize_event_author(
-            &mut unsigned_event,
-            signer_pubkey,
-            "signer_daemon.pubkey_canonicalized",
-        );
+            // Canonicalize the pubkey to match the signer keys, matching SigningSession::sign_event behavior.
+            // This prevents producing an event where event.pubkey disagrees with the keypair that signed it.
+            let signer_pubkey = self.user_keys.public_key();
+            canonicalize_event_author(
+                &mut unsigned_event,
+                signer_pubkey,
+                "signer_daemon.pubkey_canonicalized",
+            );
 
-        // Sign the event with user keys (consumes unsigned_event)
-        let signed_event = unsigned_event
-            .sign(&self.user_keys)
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+            // Sign the event with user keys (consumes unsigned_event)
+            let signed_event = unsigned_event
+                .sign(&self.user_keys)
+                .await
+                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
-        self.finish_group_signing(group, &signed_event).await?;
+            self.finish_group_signing(group, &signed_event).await?;
+            Ok(signed_event)
+        }
+        .await;
+        let signed_event = if keycast_core::signature_audit::enabled() {
+            self.record_signature(&unsigned_event, &request["id"], attempt)
+                .await?
+        } else {
+            attempt?
+        };
         tracing::debug!("Successfully signed event: {}", signed_event.id);
 
         self.spawn_update_activity();
@@ -2444,6 +2454,42 @@ impl Nip46Handler {
             "id": request_id,
             "result": serde_json::to_string(&signed_event)?
         }))
+    }
+
+    /// Record a `sign_event` attempt (signed, or refused by authorization or policy) before
+    /// answering. A signature the audit could not record is not handed out.
+    async fn record_signature(
+        &self,
+        event: &UnsignedEvent,
+        request_id: &serde_json::Value,
+        attempt: SignerResult<Event>,
+    ) -> SignerResult<Event> {
+        use keycast_core::signature_audit::{record, Outcome, SignatureEvent, Signer, Transport};
+        let outcome = match &attempt {
+            Ok(signed) => Outcome::Signed {
+                event_id: signed.id.to_hex(),
+            },
+            Err(SignerError::PermissionDenied(_)) => Outcome::Refused {
+                reason: "permission_denied",
+            },
+            Err(_) => return attempt,
+        };
+        let user_pubkey = self.user_keys.public_key().to_hex();
+        let request_id = request_id.as_str();
+        let signer = Signer {
+            tenant_id: self.tenant_id,
+            user_pubkey: &user_pubkey,
+            authorization_id: i64::from(self.authorization_id),
+            is_oauth: self.is_oauth,
+            transport: Transport::Nip46,
+            request_id,
+        };
+        let row = SignatureEvent::for_event(&signer, event, outcome);
+        if let Err(error) = record(&self.pool, &row).await {
+            tracing::error!(error = %error, "signature audit write failed; withholding the answer");
+            return Err(SignerError::internal("signature audit unavailable"));
+        }
+        attempt
     }
 
     /// Queue activity for the bounded, coalescing relay writer.

@@ -252,6 +252,12 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 
 Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --bin keycast --features aws`. The key needs `kms:Encrypt`, `kms:Decrypt`, and `kms:DescribeKey`.
 
+### Signature audit
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SIGNATURE_AUDIT` | *(off)* | `on` appends a row to `signature_events` for every `sign_event` request over HTTP RPC and NIP-46, signed or refused by authorization or policy: tenant, user pubkey, authorization, transport, kind, event id, the relay of a relay AUTH event, the `h` group of a group event, outcome and reason, request id. Never content, other tags or keys. The row is written before the answer; if it cannot be written, the signature is withheld. The table refuses updates and deletes, except a delete in a transaction that sets `keycast.signature_events_retention = 'on'` |
+
 ### Multi-tenancy
 
 | Variable | Default | Description |
