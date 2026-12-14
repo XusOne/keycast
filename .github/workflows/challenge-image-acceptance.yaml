@@ -14,7 +14,8 @@ permissions:
 
 jobs:
   acceptance:
-    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    # Pushes to upstream's registry: only in the upstream repository.
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'divinevideo/keycast'
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:

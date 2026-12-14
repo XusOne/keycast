@@ -70,7 +70,8 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     # Manual runs must use the workflow and script on the default branch.
-    if: github.ref == 'refs/heads/main'
+    # Upstream's production deploy: only in the upstream repository.
+    if: github.ref == 'refs/heads/main' && github.repository == 'divinevideo/keycast'
     env:
       # The script reads the request from the event file, so untrusted request
       # fields never pass through an expression or a command line.
