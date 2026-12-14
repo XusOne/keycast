@@ -197,6 +197,17 @@ impl OidcProvider {
                         "discovery names another issuer".into(),
                     ));
                 }
+                for endpoint in [
+                    &metadata.authorization_endpoint,
+                    &metadata.token_endpoint,
+                    &metadata.jwks_uri,
+                ] {
+                    if !keycast_core::oidc_login::is_allowed_issuer_url(endpoint) {
+                        return Err(OidcError::Unavailable(
+                            "discovery names an endpoint that is not https".into(),
+                        ));
+                    }
+                }
                 Ok(metadata)
             })
             .await
@@ -277,6 +288,18 @@ impl OidcProvider {
             .map_err(|_| OidcError::Refused("invalid_token"))?;
         if claims.expires_at.is_none() || claims.issued_at.is_none() {
             return Err(OidcError::Refused("missing_time_claims"));
+        }
+        // OIDC Core 3.1.3.7: with several audiences, the authorized party must be this client.
+        let audience_count = match &claims.audiences {
+            Some(jwt_simple::prelude::Audiences::AsSet(set)) => set.len(),
+            Some(jwt_simple::prelude::Audiences::AsString(_)) => 1,
+            None => 0,
+        };
+        if audience_count > 1
+            && claims.custom.get("azp").and_then(Value::as_str)
+                != Some(self.settings.client_id.as_str())
+        {
+            return Err(OidcError::Refused("wrong_authorized_party"));
         }
         let mut all = claims.custom;
         if let Some(subject) = claims.subject {
@@ -487,6 +510,43 @@ mod tests {
             provider.verify(&token, "n").await,
             Err(OidcError::Refused("unknown_key"))
         );
+    }
+
+    #[tokio::test]
+    async fn several_audiences_need_this_client_as_the_authorized_party() {
+        use jwt_simple::prelude::{Claims, RSAKeyPairLike};
+        let (issuer, provider) = provider();
+        provider
+            .verify(
+                &issuer.token(serde_json::json!({ "sub": "u" }), "n", ISSUER, CLIENT_ID),
+                "n",
+            )
+            .await
+            .unwrap();
+        let multi = |azp: Option<&str>| {
+            let mut custom = serde_json::Map::new();
+            if let Some(azp) = azp {
+                custom.insert("azp".into(), Value::String(azp.into()));
+            }
+            let claims = Claims::with_custom_claims(custom, JwtDuration::from_mins(5))
+                .with_issuer(ISSUER)
+                .with_audiences(HashSet::from([
+                    CLIENT_ID.to_string(),
+                    "other-client".to_string(),
+                ]))
+                .with_subject("u")
+                .with_nonce(sha256_hex("n"));
+            issuer.key.sign(claims).unwrap()
+        };
+        assert_eq!(
+            provider.verify(&multi(None), "n").await,
+            Err(OidcError::Refused("wrong_authorized_party"))
+        );
+        assert_eq!(
+            provider.verify(&multi(Some("other-client")), "n").await,
+            Err(OidcError::Refused("wrong_authorized_party"))
+        );
+        assert!(provider.verify(&multi(Some(CLIENT_ID)), "n").await.is_ok());
     }
 
     #[tokio::test]

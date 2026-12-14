@@ -258,7 +258,7 @@ Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` send
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OIDC_ISSUER` | *(off)* | Issuer URL (https); discovery is read from `<issuer>/.well-known/openid-configuration` and must name the same issuer |
+| `OIDC_ISSUER` | *(off)* | Issuer URL (https; http only for exactly `localhost` or `127.0.0.1`); discovery is read from `<issuer>/.well-known/openid-configuration`, must name the same issuer, and its endpoints must be https by the same rule. With several audiences in an ID token, `azp` must be this client |
 | `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | — | This server's confidential client at the issuer (`client_secret_basic`) |
 | `OIDC_REDIRECT_URI` | — | This server's `https://<host>/api/oidc/callback`, as registered at the issuer |
 | `OIDC_PROVIDER_ID` | `oidc` | Short name (a-z, 0-9, `_`, `-`; up to 32) |
@@ -266,6 +266,8 @@ Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` send
 | `OIDC_SUBJECT_CLAIM` | `sub` | The string claim that identifies the person |
 | `OIDC_REQUIRED_CLAIMS` | *(none)* | Comma-separated claims that must be present and non-empty, else the sign-in is refused |
 | `OIDC_RECORDED_CLAIMS` | *(none)* | Comma-separated claims kept on the identity (`user_identities.claims`) at each sign-in |
+| `OIDC_ORG_CLAIM` | *(none)* | A claim naming the person's organization; when set, the sign-in is refused unless its value is in `OIDC_ALLOWED_ORGS` |
+| `OIDC_ALLOWED_ORGS` | *(none)* | Comma-separated organizations accepted; required when `OIDC_ORG_CLAIM` is set |
 | `OIDC_DISPLAY_NAME` | `Single sign-on` | Name for the sign-in button |
 
 ### Multi-tenancy

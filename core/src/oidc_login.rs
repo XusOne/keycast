@@ -33,6 +33,26 @@ pub struct OidcSettings {
     pub recorded_claims: Vec<String>,
     /// Name shown on the sign-in button (`OIDC_DISPLAY_NAME`, default `Single sign-on`).
     pub display_name: String,
+    /// The claim that names the person's organization (`OIDC_ORG_CLAIM`), if the issuer
+    /// serves several and this deployment accepts only some.
+    pub org_claim: Option<String>,
+    /// The organizations accepted (`OIDC_ALLOWED_ORGS`, comma-separated); required, and
+    /// enforced, when `OIDC_ORG_CLAIM` is set.
+    pub allowed_orgs: Vec<String>,
+}
+
+/// An `https` URL, or `http` only for exactly `localhost` or `127.0.0.1` (any port), for
+/// development. `http://localhost.example.org` is refused.
+pub fn is_allowed_issuer_url(url: &str) -> bool {
+    if url.starts_with("https://") && url.len() > "https://".len() {
+        return true;
+    }
+    let Some(rest) = url.strip_prefix("http://") else {
+        return false;
+    };
+    let host_and_port = rest.split('/').next().unwrap_or("");
+    let host = host_and_port.split(':').next().unwrap_or("");
+    host == "localhost" || host == "127.0.0.1"
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -72,9 +92,10 @@ impl OidcSettings {
             return Ok(None);
         };
         let issuer = issuer.trim_end_matches('/').to_string();
-        if !(issuer.starts_with("https://") || issuer.starts_with("http://localhost")) {
+        if !is_allowed_issuer_url(&issuer) {
             return Err(OidcSettingsError::Invalid(
-                "OIDC_ISSUER must be an https URL".to_string(),
+                "OIDC_ISSUER must be an https URL (http only for localhost or 127.0.0.1)"
+                    .to_string(),
             ));
         }
         let id = get("OIDC_PROVIDER_ID").unwrap_or_else(|| "oidc".to_string());
@@ -99,6 +120,10 @@ impl OidcSettings {
         if !scopes.iter().any(|s| s == "openid") {
             scopes.insert(0, "openid".to_string());
         }
+        let org_claim = get("OIDC_ORG_CLAIM");
+        if org_claim.is_some() && list(get("OIDC_ALLOWED_ORGS"), ',').is_empty() {
+            return Err(OidcSettingsError::Missing("OIDC_ALLOWED_ORGS"));
+        }
         Ok(Some(Self {
             id,
             issuer,
@@ -110,6 +135,8 @@ impl OidcSettings {
             required_claims: list(get("OIDC_REQUIRED_CLAIMS"), ','),
             recorded_claims: list(get("OIDC_RECORDED_CLAIMS"), ','),
             display_name: get("OIDC_DISPLAY_NAME").unwrap_or_else(|| "Single sign-on".to_string()),
+            org_claim,
+            allowed_orgs: list(get("OIDC_ALLOWED_ORGS"), ','),
         }))
     }
 
@@ -143,6 +170,12 @@ impl OidcSettings {
                 return Err(OidcClaimsError::MissingRequiredClaim(name.clone()));
             }
         }
+        if let Some(org_claim) = &self.org_claim {
+            let org = claims.get(org_claim).and_then(Value::as_str);
+            if !org.is_some_and(|org| self.allowed_orgs.iter().any(|allowed| allowed == org)) {
+                return Err(OidcClaimsError::OrgNotAllowed);
+            }
+        }
         let mut recorded = Map::new();
         for name in &self.recorded_claims {
             if let Some(value) = claims.get(name) {
@@ -172,6 +205,8 @@ pub enum OidcClaimsError {
     MissingSubject,
     #[error("the ID token lacks the required claim {0}")]
     MissingRequiredClaim(String),
+    #[error("the ID token names an organization this deployment does not accept")]
+    OrgNotAllowed,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -284,8 +319,43 @@ mod tests {
             OidcSettingsError::Missing("OIDC_CLIENT_SECRET")
         );
         assert!(settings(&[("OIDC_ISSUER", "http://id.example.org")]).is_err());
+        assert!(settings(&[("OIDC_ISSUER", "http://localhost.example.org")]).is_err());
+        assert!(settings(&[("OIDC_ISSUER", "http://localhost:8080")])
+            .unwrap()
+            .is_some());
+        assert!(settings(&[("OIDC_ISSUER", "http://127.0.0.1/issuer")])
+            .unwrap()
+            .is_some());
+        assert_eq!(
+            settings(&[("OIDC_ORG_CLAIM", "org")]).unwrap_err(),
+            OidcSettingsError::Missing("OIDC_ALLOWED_ORGS")
+        );
         assert!(settings(&[("OIDC_PROVIDER_ID", "Corp")]).is_err());
         assert!(settings(&[("OIDC_PROVIDER_ID", "-x")]).is_err());
+    }
+
+    #[test]
+    fn only_allowed_orgs_sign_in_when_an_org_claim_is_configured() {
+        let s = settings(&[
+            ("OIDC_ORG_CLAIM", "org"),
+            ("OIDC_ALLOWED_ORGS", "org-1, org-2"),
+        ])
+        .unwrap()
+        .unwrap();
+        let claims = |v: Value| v.as_object().unwrap().clone();
+        assert!(s
+            .identity_from_claims(&claims(serde_json::json!({ "sub": "u", "org": "org-2" })))
+            .is_ok());
+        for bad in [
+            serde_json::json!({ "sub": "u", "org": "org-3" }),
+            serde_json::json!({ "sub": "u" }),
+            serde_json::json!({ "sub": "u", "org": ["org-1"] }),
+        ] {
+            assert_eq!(
+                s.identity_from_claims(&claims(bad)),
+                Err(OidcClaimsError::OrgNotAllowed)
+            );
+        }
     }
 
     #[test]
