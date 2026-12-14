@@ -49,8 +49,20 @@ In one transaction, in the request's tenant:
 - their unconsumed refresh tokens are consumed.
 
 Then each revoked bunker key is sent to the local signer as a `Remove`, which marks its cached
-handler revoked and publishes the invalidation to the other instances. An `admin_audit_events`
+handler revoked. Other instances refuse the grant on their next request, which re-checks it in
+the database; dropping their cached handler at once (and its decrypted key) needs the
+revocation broadcast of the companion change "publish authorization revocation to every
+instance". An `admin_audit_events`
 row records the actor (`service:grant-revocation`), the account, the count and the reason.
+
+## What it does not touch
+
+- The person's sign-in session (`keycast_session`, a UCAN) is untouched, so a removed member
+  can still approve a new grant until that session ends. For a person who left, pair this call
+  with `PUT /api/admin/users/:pubkey/status` (suspend), or with a session deny-list where one
+  exists.
+- Team and group authorizations (the `authorizations` table) are out of scope; only OAuth
+  authorizations are revoked.
 
 ## Response
 
