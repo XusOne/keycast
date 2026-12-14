@@ -41,6 +41,20 @@ CREATE TRIGGER signature_events_append_only
     BEFORE UPDATE OR DELETE ON signature_events
     FOR EACH ROW EXECUTE FUNCTION signature_events_append_only();
 
+-- TRUNCATE skips row triggers: refuse it with a statement trigger, with the same opt-in.
+CREATE FUNCTION signature_events_no_truncate() RETURNS trigger AS $$
+BEGIN
+    IF current_setting('keycast.signature_events_retention', true) = 'on' THEN
+        RETURN NULL;
+    END IF;
+    RAISE EXCEPTION 'signature_events is append-only';
+END;
+$$ LANGUAGE plpgsql;
+
+CREATE TRIGGER signature_events_no_truncate
+    BEFORE TRUNCATE ON signature_events
+    FOR EACH STATEMENT EXECUTE FUNCTION signature_events_no_truncate();
+
 -- Support may read the audit: it holds no secret, content or token.
 GRANT SELECT (
     id, created_at, tenant_id, user_pubkey, authorization_id, is_oauth, transport, method,

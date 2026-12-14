@@ -32,6 +32,8 @@ impl Transport {
 pub enum Outcome {
     /// Signed; the event id.
     Signed { event_id: String },
+    /// Signed something that is not an event (a creator-binding payload); no id.
+    SignedPayload,
     /// Refused before signing; a stable reason code.
     Refused { reason: &'static str },
 }
@@ -107,6 +109,31 @@ impl SignatureEvent {
     }
 }
 
+impl SignatureEvent {
+    /// The row for a signing method other than `sign_event`: `sign_canonical` (a
+    /// creator-binding payload, no kind) or `nip17_wrap` (a kind 13 seal per recipient).
+    pub fn for_method(
+        signer: &Signer<'_>,
+        method: &str,
+        kind: Option<u16>,
+        outcome: Outcome,
+    ) -> Self {
+        Self {
+            tenant_id: signer.tenant_id,
+            user_pubkey: signer.user_pubkey.to_string(),
+            authorization_id: signer.authorization_id,
+            is_oauth: signer.is_oauth,
+            transport: signer.transport,
+            method: bounded(method),
+            kind,
+            relay: None,
+            group_id: None,
+            outcome,
+            request_id: signer.request_id.map(bounded),
+        }
+    }
+}
+
 /// Whether the deployment records signatures, read once from `SIGNATURE_AUDIT`.
 pub fn enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
@@ -122,6 +149,7 @@ fn parse_enabled(value: Option<&str>) -> bool {
 pub async fn record(pool: &PgPool, event: &SignatureEvent) -> Result<(), sqlx::Error> {
     let (outcome, event_id, reason) = match &event.outcome {
         Outcome::Signed { event_id } => ("signed", Some(event_id.as_str()), None),
+        Outcome::SignedPayload => ("signed", None, None),
         Outcome::Refused { reason } => ("refused", None, Some(*reason)),
     };
     sqlx::query(
@@ -219,6 +247,31 @@ mod tests {
     }
 
     #[test]
+    fn other_methods_record_their_name_and_kind_only() {
+        let row = SignatureEvent::for_method(
+            &signer(),
+            "nip17_wrap",
+            Some(13),
+            Outcome::Signed {
+                event_id: "e".repeat(64),
+            },
+        );
+        assert_eq!(
+            (
+                row.method.as_str(),
+                row.kind,
+                row.relay.clone(),
+                row.group_id.clone()
+            ),
+            ("nip17_wrap", Some(13), None, None)
+        );
+        let row =
+            SignatureEvent::for_method(&signer(), "sign_canonical", None, Outcome::SignedPayload);
+        assert_eq!(row.kind, None);
+        assert_eq!(row.outcome, Outcome::SignedPayload);
+    }
+
+    #[test]
     fn long_values_are_cut_on_a_character_boundary() {
         let long = "é".repeat(400);
         assert_eq!(bounded(&long).len(), 512);
@@ -308,6 +361,10 @@ mod database_tests {
             .execute(&pool)
             .await;
         assert!(delete.is_err(), "delete must be refused");
+        let truncate = sqlx::query("TRUNCATE signature_events")
+            .execute(&pool)
+            .await;
+        assert!(truncate.is_err(), "truncate must be refused");
 
         // A retention job deletes only when it says so in its own transaction.
         let mut tx = pool.begin().await.unwrap();

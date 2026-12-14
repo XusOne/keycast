@@ -256,7 +256,7 @@ Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --b
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `SIGNATURE_AUDIT` | *(off)* | `on` appends a row to `signature_events` for every `sign_event` request over HTTP RPC and NIP-46, signed or refused by authorization or policy: tenant, user pubkey, authorization, transport, kind, event id, the relay of a relay AUTH event, the `h` group of a group event, outcome and reason, request id. Never content, other tags or keys. The row is written before the answer; if it cannot be written, the signature is withheld. The table refuses updates and deletes, except a delete in a transaction that sets `keycast.signature_events_retention = 'on'`. Not covered: the older `POST /api/user/sign` route; a deployment that needs every signature audited does not expose it |
+| `SIGNATURE_AUDIT` | *(off)* | `on` appends a row to `signature_events` for every signature made with a person's key over HTTP RPC and NIP-46, before the answer: `sign_event` (signed, or refused by authorization, policy or the minor DM gate), `sign_canonical` (creator-binding payloads, no kind or id) and `nip17_wrap_batch` (one row per gift wrap, kind 13, the gift wrap's id). Columns: tenant, user pubkey, authorization, transport, method, kind, event id, the relay of a relay AUTH event, the `h` group, outcome and reason, request id. Never content, other tags or keys. If the row cannot be written, the answer is withheld. Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, except in a transaction that sets `keycast.signature_events_retention = 'on'`. Not covered: the older `POST /api/user/sign` route; a deployment that needs every signature audited does not expose it |
 
 ### Multi-tenancy
 
