@@ -1356,9 +1356,10 @@ async fn mark_cached_authorization_revoked(
     }
 }
 
-/// Tell every instance to drop its cached handler for a revoked authorization. The bunker
-/// key may be owned, and its handler cached, on another instance; there the next request
-/// reloads the authorization from the database, where it is revoked.
+/// Tell every instance to drop its cached handler for a revoked authorization, as an
+/// `Upsert` already does. Requests on another instance are refused anyway, because each
+/// one re-checks the authorization in the database (`binding_state`); dropping the handler
+/// there releases its decrypted key and the tombstone answers at once, without that query.
 async fn broadcast_revocation(
     coordinator: &ClusterCoordinator,
     bunker_pubkey: &str,
@@ -1698,7 +1699,7 @@ impl UnifiedSigner {
                                 {
                                     tracing::warn!(
                                         error = %error,
-                                        "Failed to publish revocation to the cluster; other instances keep a cached handler until it expires"
+                                        "Failed to publish revocation to the cluster; other instances keep their cached handler, but each request there still re-checks the authorization in the database"
                                     );
                                 }
                             });
