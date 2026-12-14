@@ -752,14 +752,16 @@ pub fn new_http_handler_cache() -> HttpHandlerCache {
     )
 }
 
-/// A handler holds the user's decrypted key: dropped after an hour idle, and in any case
-/// after `ttl` (`SIGNING_KEY_CACHE_TTL_SECS`), however busy.
-fn build_http_handler_cache(capacity: u64, ttl: std::time::Duration) -> HttpHandlerCache {
-    Cache::builder()
+/// A handler holds the user's decrypted key: dropped after an hour idle, and, when
+/// `SIGNING_KEY_CACHE_TTL_SECS` is set, after `ttl` however busy.
+fn build_http_handler_cache(capacity: u64, ttl: Option<std::time::Duration>) -> HttpHandlerCache {
+    let builder = Cache::builder()
         .max_capacity(capacity)
-        .time_to_idle(std::time::Duration::from_secs(3600)) // 1 hour idle timeout
-        .time_to_live(ttl)
-        .build()
+        .time_to_idle(std::time::Duration::from_secs(3600)); // 1 hour idle timeout
+    match ttl {
+        Some(ttl) => builder.time_to_live(ttl).build(),
+        None => builder.build(),
+    }
 }
 
 /// Insert handler into cache under both keys for dual-path lookups
@@ -778,7 +780,13 @@ mod tests {
 
     #[test]
     fn cached_handlers_have_a_bounded_lifetime_as_well_as_an_idle_timeout() {
-        let cache = build_http_handler_cache(10, std::time::Duration::from_secs(900));
+        let unbounded = build_http_handler_cache(10, None);
+        assert_eq!(unbounded.policy().time_to_live(), None);
+        assert_eq!(
+            unbounded.policy().time_to_idle(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+        let cache = build_http_handler_cache(10, Some(std::time::Duration::from_secs(900)));
         assert_eq!(
             cache.policy().time_to_live(),
             Some(std::time::Duration::from_secs(900))
@@ -789,7 +797,7 @@ mod tests {
         );
         assert_eq!(
             new_http_handler_cache().policy().time_to_live(),
-            Some(keycast_core::env_config::signing_key_cache_ttl())
+            keycast_core::env_config::signing_key_cache_ttl()
         );
     }
 

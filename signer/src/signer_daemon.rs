@@ -1110,11 +1110,12 @@ const DEFAULT_HANDLER_CACHE_SIZE: usize = 1_000_000;
 /// The handler cache. A handler holds the user's decrypted key, so its life in memory is
 /// bounded (`SIGNING_KEY_CACHE_TTL_SECS`), not only its count: past the bound it is dropped
 /// and the next request loads the authorization and decrypts the key again.
-fn new_handler_cache(capacity: u64, ttl: Duration) -> Cache<String, Nip46Handler> {
-    Cache::builder()
-        .max_capacity(capacity)
-        .time_to_live(ttl)
-        .build()
+fn new_handler_cache(capacity: u64, ttl: Option<Duration>) -> Cache<String, Nip46Handler> {
+    let builder = Cache::builder().max_capacity(capacity);
+    match ttl {
+        Some(ttl) => builder.time_to_live(ttl).build(),
+        None => builder.build(),
+    }
 }
 
 pub struct UnifiedSigner {
@@ -2616,7 +2617,8 @@ mod authorization_lookup_tests {
 
     #[tokio::test]
     async fn handler_cache_entries_expire_after_the_configured_lifetime() {
-        let cache = new_handler_cache(4, Duration::from_millis(50));
+        assert_eq!(new_handler_cache(4, None).policy().time_to_live(), None);
+        let cache = new_handler_cache(4, Some(Duration::from_millis(50)));
         assert_eq!(
             cache.policy().time_to_live(),
             Some(Duration::from_millis(50))

@@ -12,22 +12,17 @@ pub fn configured_positive_usize(name: &str, default: usize) -> usize {
 /// Environment variable bounding how long a signer with a decrypted key stays cached.
 pub const SIGNING_KEY_CACHE_TTL_ENV: &str = "SIGNING_KEY_CACHE_TTL_SECS";
 
-/// Default bound: a day. A cached signer holds a decrypted secret key; past this it is
-/// dropped and the next request loads (and decrypts) the key again.
-pub const DEFAULT_SIGNING_KEY_CACHE_TTL_SECS: u64 = 24 * 60 * 60;
-
 /// The longest a cached signer may live, from `SIGNING_KEY_CACHE_TTL_SECS` (seconds, at
-/// least 1). Unset, empty or not a positive number: the default.
-pub fn signing_key_cache_ttl() -> std::time::Duration {
+/// least 1). Unset, empty or not a positive number: `None`, no bound, as before.
+pub fn signing_key_cache_ttl() -> Option<std::time::Duration> {
     signing_key_cache_ttl_from(std::env::var(SIGNING_KEY_CACHE_TTL_ENV).ok().as_deref())
 }
 
-fn signing_key_cache_ttl_from(value: Option<&str>) -> std::time::Duration {
-    let secs = value
+fn signing_key_cache_ttl_from(value: Option<&str>) -> Option<std::time::Duration> {
+    value
         .and_then(|value| value.trim().parse::<u64>().ok())
         .filter(|secs| *secs > 0)
-        .unwrap_or(DEFAULT_SIGNING_KEY_CACHE_TTL_SECS);
-    std::time::Duration::from_secs(secs)
+        .map(std::time::Duration::from_secs)
 }
 
 #[cfg(test)]
@@ -36,16 +31,13 @@ mod tests {
     use std::time::Duration;
 
     #[test]
-    fn signing_key_cache_ttl_defaults_to_a_day_and_takes_positive_seconds() {
-        let day = Duration::from_secs(DEFAULT_SIGNING_KEY_CACHE_TTL_SECS);
-        assert_eq!(signing_key_cache_ttl_from(None), day);
-        assert_eq!(signing_key_cache_ttl_from(Some("")), day);
-        assert_eq!(signing_key_cache_ttl_from(Some("0")), day);
-        assert_eq!(signing_key_cache_ttl_from(Some("-5")), day);
-        assert_eq!(signing_key_cache_ttl_from(Some("soon")), day);
+    fn signing_key_cache_ttl_is_unbounded_unless_set_to_positive_seconds() {
+        for value in [None, Some(""), Some("0"), Some("-5"), Some("soon")] {
+            assert_eq!(signing_key_cache_ttl_from(value), None, "{value:?}");
+        }
         assert_eq!(
             signing_key_cache_ttl_from(Some(" 900 ")),
-            Duration::from_secs(900)
+            Some(Duration::from_secs(900))
         );
     }
 }
