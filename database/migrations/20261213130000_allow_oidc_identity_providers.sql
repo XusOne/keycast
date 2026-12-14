@@ -6,3 +6,6 @@ ALTER TABLE user_identities DROP CONSTRAINT user_identities_provider_check;
 ALTER TABLE user_identities ADD CONSTRAINT user_identities_provider_check
     CHECK (provider IN ('google', 'apple') OR provider ~ '^oidc:[a-z0-9][a-z0-9_-]{0,31}$');
 ALTER TABLE user_identities ADD COLUMN claims JSONB;
+
+-- The recorded claims are identity attributes the operator chose to keep, never a token.
+GRANT SELECT (claims) ON public.user_identities TO support_reader;
