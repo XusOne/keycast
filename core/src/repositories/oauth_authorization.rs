@@ -16,6 +16,14 @@ pub struct RememberedAuthorization {
     pub policy_id: Option<i32>,
 }
 
+/// An authorization revoked by [`OAuthAuthorizationRepository::revoke_all_for_user`].
+#[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
+pub struct RevokedAuthorization {
+    pub id: i32,
+    #[sqlx(rename = "bunker_public_key")]
+    pub bunker_pubkey: String,
+}
+
 /// Parameters for creating a new OAuth authorization.
 #[derive(Debug, Clone)]
 pub struct CreateOAuthAuthorizationParams {
@@ -363,6 +371,42 @@ impl OAuthAuthorizationRepository {
         .execute(&self.pool)
         .await?;
         Ok(())
+    }
+
+    /// Revoke every active authorization of a user in a tenant, and consume their refresh
+    /// tokens, in one transaction. Returns the revoked authorizations (id and bunker pubkey)
+    /// so the caller can drop them from the signers' caches. Idempotent: a second call
+    /// revokes nothing and returns an empty list.
+    pub async fn revoke_all_for_user(
+        &self,
+        user_pubkey: &str,
+        tenant_id: i64,
+    ) -> Result<Vec<RevokedAuthorization>, RepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        let revoked: Vec<RevokedAuthorization> = sqlx::query_as(
+            "UPDATE oauth_authorizations
+             SET revoked_at = NOW(), updated_at = NOW()
+             WHERE tenant_id = $1 AND user_pubkey = $2 AND revoked_at IS NULL
+             RETURNING id, bunker_public_key",
+        )
+        .bind(tenant_id)
+        .bind(user_pubkey)
+        .fetch_all(&mut *tx)
+        .await?;
+        if !revoked.is_empty() {
+            let ids: Vec<i32> = revoked.iter().map(|grant| grant.id).collect();
+            sqlx::query(
+                "UPDATE oauth_refresh_tokens
+                 SET consumed_at = NOW()
+                 WHERE tenant_id = $1 AND authorization_id = ANY($2) AND consumed_at IS NULL",
+            )
+            .bind(tenant_id)
+            .bind(&ids)
+            .execute(&mut *tx)
+            .await?;
+        }
+        tx.commit().await?;
+        Ok(revoked)
     }
 
     /// Find bunker pubkey by redirect origin.
