@@ -746,9 +746,19 @@ pub fn new_http_handler_cache() -> HttpHandlerCache {
 
     tracing::info!("HTTP handler cache capacity: {}", cache_size);
 
+    build_http_handler_cache(
+        cache_size,
+        keycast_core::env_config::signing_key_cache_ttl(),
+    )
+}
+
+/// A handler holds the user's decrypted key: dropped after an hour idle, and in any case
+/// after `ttl` (`SIGNING_KEY_CACHE_TTL_SECS`), however busy.
+fn build_http_handler_cache(capacity: u64, ttl: std::time::Duration) -> HttpHandlerCache {
     Cache::builder()
-        .max_capacity(cache_size)
+        .max_capacity(capacity)
         .time_to_idle(std::time::Duration::from_secs(3600)) // 1 hour idle timeout
+        .time_to_live(ttl)
         .build()
 }
 
@@ -765,6 +775,23 @@ pub async fn insert_handler_dual_key(cache: &HttpHandlerCache, handler: Arc<Http
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_handlers_have_a_bounded_lifetime_as_well_as_an_idle_timeout() {
+        let cache = build_http_handler_cache(10, std::time::Duration::from_secs(900));
+        assert_eq!(
+            cache.policy().time_to_live(),
+            Some(std::time::Duration::from_secs(900))
+        );
+        assert_eq!(
+            cache.policy().time_to_idle(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+        assert_eq!(
+            new_http_handler_cache().policy().time_to_live(),
+            Some(keycast_core::env_config::signing_key_cache_ttl())
+        );
+    }
 
     #[tokio::test]
     async fn nip04_decrypt_rejects_content_with_a_malformed_iv() {

@@ -1107,6 +1107,16 @@ impl Nip46Handler {
 /// This is a hard cap - moka evicts LRU entries when full
 const DEFAULT_HANDLER_CACHE_SIZE: usize = 1_000_000;
 
+/// The handler cache. A handler holds the user's decrypted key, so its life in memory is
+/// bounded (`SIGNING_KEY_CACHE_TTL_SECS`), not only its count: past the bound it is dropped
+/// and the next request loads the authorization and decrypts the key again.
+fn new_handler_cache(capacity: u64, ttl: Duration) -> Cache<String, Nip46Handler> {
+    Cache::builder()
+        .max_capacity(capacity)
+        .time_to_live(ttl)
+        .build()
+}
+
 pub struct UnifiedSigner {
     handlers: Cache<String, Nip46Handler>, // bunker_pubkey -> handler (concurrent LRU cache)
     client: Client,
@@ -1408,7 +1418,10 @@ impl UnifiedSigner {
             .and_then(|s| s.parse().ok())
             .unwrap_or(DEFAULT_HANDLER_CACHE_SIZE);
 
-        let handlers = Cache::builder().max_capacity(cache_size as u64).build();
+        let handlers = new_handler_cache(
+            cache_size as u64,
+            keycast_core::env_config::signing_key_cache_ttl(),
+        );
 
         tracing::info!("Initialized authorization cache (capacity: {})", cache_size);
 
@@ -2600,6 +2613,31 @@ mod request_decrypt_tests {
 #[cfg(test)]
 mod authorization_lookup_tests {
     use super::*;
+
+    #[tokio::test]
+    async fn handler_cache_entries_expire_after_the_configured_lifetime() {
+        let cache = new_handler_cache(4, Duration::from_millis(50));
+        assert_eq!(
+            cache.policy().time_to_live(),
+            Some(Duration::from_millis(50))
+        );
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let handler = Nip46Handler::new_for_test(
+            Keys::generate(),
+            Keys::generate(),
+            "hash".to_string(),
+            1,
+            1,
+            true,
+            pool,
+        );
+        cache.insert("bunker".to_string(), handler).await;
+        assert!(cache.get("bunker").await.is_some());
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        assert!(cache.get("bunker").await.is_none());
+    }
     use sqlx::postgres::PgPoolOptions;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
