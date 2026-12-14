@@ -67,9 +67,9 @@ impl TagConstraintsConfig {
             if rule
                 .allowed
                 .iter()
-                .any(|value| value.is_empty() || value.len() > MAX_VALUE_BYTES)
+                .any(|value| normalize_value(value).is_empty() || value.len() > MAX_VALUE_BYTES)
             {
-                return invalid("an allowed tag value must be 1 to 512 bytes");
+                return invalid("an allowed tag value must be 1 to 512 bytes, not only spaces");
             }
         }
         Ok(())
@@ -313,6 +313,7 @@ mod tests {
             serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "", "allowed": ["wss://a"] }] }),
             serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed": [] }] }),
             serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed": [""] }] }),
+            serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed": ["   "] }] }),
             serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed": ["wss://a"], "extra": 1 }] }),
         ] {
             assert!(
