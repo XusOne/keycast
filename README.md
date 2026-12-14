@@ -235,7 +235,7 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 | `SERVER_NSEC` | Server's Nostr secret key, used to sign UCAN session tokens (hex or `nsec`) |
 | `ALLOWED_ORIGINS` | Comma-separated CORS origins (wildcard subdomains supported) |
 | `BUNKER_RELAYS` | Comma-separated NIP-46 relay URLs the signer connects to (no default) |
-| `MASTER_KEY_PATH` | Path to the master key file — required when `KMS_PROVIDER=file` |
+| `MASTER_KEY_PATH` | Path to the master key file (base64 of 32 bytes), read at start — required when `KMS_PROVIDER=file` |
 
 ### Encryption / KMS
 
