@@ -4740,6 +4740,17 @@ fn canonical_client_pubkey(raw: &str) -> Result<String, OAuthError> {
 
 /// POST /oauth/connect
 /// User approves/denies the nostr-login connection
+/// Whether `POST /api/oauth/connect` may create its grant, which never names a policy.
+fn nostr_login_grant_allowed(policy_required: bool) -> Result<(), OAuthError> {
+    if policy_required {
+        Err(OAuthError::InvalidRequest(
+            "nostr-login grants carry no policy, and this server requires one".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub async fn connect_post(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
@@ -4784,6 +4795,9 @@ pub async fn connect_post(
         )
         .into_response());
     }
+
+    // A nostr-login grant carries no policy: refused when the server requires one.
+    nostr_login_grant_allowed(keycast_core::env_config::authorization_policy_required())?;
 
     // Extract user public key from JWT token in Authorization header
     let user_pubkey = super::auth::extract_user_for_authorization_management(&headers, tenant_id)
@@ -5008,6 +5022,15 @@ pub async fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nostr_login_grants_are_refused_while_a_policy_is_required() {
+        assert!(nostr_login_grant_allowed(false).is_ok());
+        assert!(matches!(
+            nostr_login_grant_allowed(true),
+            Err(OAuthError::InvalidRequest(_))
+        ));
+    }
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 
