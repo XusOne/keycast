@@ -624,12 +624,46 @@ fn challenge_log_prefix(challenge: &str) -> String {
     challenge.chars().take(16).collect()
 }
 
+/// Refuse a policy the deployment does not offer (`OAUTH_ALLOWED_POLICIES`).
+fn ensure_policy_allowed(policy_slug: &str) -> Result<(), OAuthError> {
+    if keycast_core::oauth_client_policy::ClientPolicyLimits::from_env().policy_allowed(policy_slug)
+    {
+        Ok(())
+    } else {
+        Err(OAuthError::InvalidRequest(format!(
+            "Policy '{}' is not offered by this server",
+            policy_slug
+        )))
+    }
+}
+
+/// Refuse a client id that is not registered, or a redirect it does not list, when
+/// `OAUTH_REGISTERED_CLIENTS_ONLY=on`.
+async fn ensure_registered_client(
+    pool: &sqlx::PgPool,
+    client_id: &str,
+    redirect_uri: &str,
+    tenant_id: i64,
+) -> Result<(), OAuthError> {
+    if !keycast_core::oauth_client_policy::ClientPolicyLimits::from_env().registered_clients_only {
+        return Ok(());
+    }
+    keycast_core::repositories::RegisteredClientRepository::new(pool.clone())
+        .validate_registered_client(client_id, redirect_uri, tenant_id)
+        .await
+        .map_err(|e| match e {
+            RepositoryError::NotFound(message) => OAuthError::InvalidRequest(message),
+            other => OAuthError::Database(other.to_string()),
+        })
+}
+
 /// Resolve policy ID from scope parameter.
 /// Parses "policy:slug" format and validates against app's default policy.
 /// Resolve policy ID from scope string (e.g., "policy:social" -> policy.id)
 async fn resolve_policy_from_scope(pool: &sqlx::PgPool, scope: &str) -> Result<i32, OAuthError> {
     // Parse scope for policy slug
     let policy_slug = parse_policy_scope(scope)?;
+    ensure_policy_allowed(&policy_slug)?;
 
     // Look up the requested policy (policies are now global)
     let policy_repo = PolicyRepository::new(pool.clone());
@@ -729,6 +763,9 @@ pub async fn authorize_get(
 
     let tenant_id = tenant.0.id;
     let pool = &auth_state.state.db;
+
+    // With OAUTH_REGISTERED_CLIENTS_ONLY=on, only registered clients may ask.
+    ensure_registered_client(pool, &params.client_id, &params.redirect_uri, tenant_id).await?;
 
     // Validate redirect_uri against registered client patterns (only if client is registered).
     // Open OAuth: unregistered client_ids are permitted; registration only narrows redirect URIs.
@@ -962,6 +999,14 @@ pub async fn authorize_get(
     // Load policy info from scope for display
     // Default to "policy:full" if no scope provided (permissive for dev, can tighten later)
     let scope_str = params.scope.as_deref().unwrap_or("policy:full");
+    // With OAUTH_ALLOWED_POLICIES set, never show consent for another policy (and no
+    // fallback to `social` for a malformed scope).
+    if keycast_core::oauth_client_policy::ClientPolicyLimits::from_env()
+        .allowed_policies
+        .is_some()
+    {
+        ensure_policy_allowed(&parse_policy_scope(scope_str)?)?;
+    }
     let policy_info_json = {
         // Parse policy slug from scope
         let policy_slug = match parse_policy_scope(scope_str) {
@@ -2549,6 +2594,16 @@ pub async fn authorize_post(
         None
     }
     .ok_or(OAuthError::Unauthorized)?;
+
+    // The approval names its client, redirect and policy itself: check them as the GET did.
+    ensure_registered_client(
+        &auth_state.state.db,
+        &req.client_id,
+        &req.redirect_uri,
+        tenant_id,
+    )
+    .await?;
+    ensure_policy_allowed(&parse_policy_scope(&req.scope)?)?;
 
     // Generate authorization code
     let code: String = rand::thread_rng()

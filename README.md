@@ -252,6 +252,13 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 
 Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --bin keycast --features aws`. The key needs `kms:Encrypt`, `kms:Decrypt`, and `kms:DescribeKey`.
 
+### OAuth clients and policies
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OAUTH_REGISTERED_CLIENTS_ONLY` | *(off)* | `on`: `/api/oauth/authorize` (GET and the approval POST) accepts only client ids registered for the tenant (`registered_clients`), with a redirect URI they list. Off: any client id may ask, as before |
+| `OAUTH_ALLOWED_POLICIES` | *(all)* | Comma-separated policy slugs a grant may name. A request for another policy is refused before consent and at code exchange (headless and social flows included). Unset: every policy |
+
 ### Multi-tenancy
 
 | Variable | Default | Description |
