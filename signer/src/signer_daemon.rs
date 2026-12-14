@@ -2295,42 +2295,32 @@ impl SigningHandler for Nip46Handler {
             self.authorization_id
         );
 
-        let attempt: SignerResult<Event> = async {
-            self.ensure_authorization_active()?;
-            self.validate_group_authorization().await?;
+        self.ensure_authorization_active()?;
+        self.validate_group_authorization().await?;
 
-            // Check account status, minor DM gate, and policy permissions before signing
-            self.check_user_sign_gates(&unsigned_event).await?;
-            self.validate_permissions_for_sign(&unsigned_event).await?;
-            // Recheck after the awaits: clock-derived expiry can fall due mid-request.
-            self.ensure_authorization_active()?;
-            let group = self.validate_group_authorization().await?;
+        // Check account status, minor DM gate, and policy permissions before signing
+        self.check_user_sign_gates(&unsigned_event).await?;
+        self.validate_permissions_for_sign(&unsigned_event).await?;
+        // Recheck after the awaits: clock-derived expiry can fall due mid-request.
+        self.ensure_authorization_active()?;
+        let group = self.validate_group_authorization().await?;
 
-            // Canonicalize the pubkey to match the signer keys, matching SigningSession::sign_event behavior.
-            // This prevents producing an event where event.pubkey disagrees with the keypair that signed it.
-            let signer_pubkey = self.user_keys.public_key();
-            canonicalize_event_author(
-                &mut unsigned_event,
-                signer_pubkey,
-                "signer_daemon.pubkey_canonicalized",
-            );
+        // Canonicalize the pubkey to match the signer keys, matching SigningSession::sign_event behavior.
+        // This prevents producing an event where event.pubkey disagrees with the keypair that signed it.
+        let signer_pubkey = self.user_keys.public_key();
+        canonicalize_event_author(
+            &mut unsigned_event,
+            signer_pubkey,
+            "signer_daemon.pubkey_canonicalized",
+        );
 
-            // Sign the event with user keys (consumes unsigned_event)
-            let signed_event = unsigned_event
-                .sign(&self.user_keys)
-                .await
-                .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
+        // Sign the event with user keys (consumes unsigned_event)
+        let signed_event = unsigned_event
+            .sign(&self.user_keys)
+            .await
+            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)?;
 
-            self.finish_group_signing(group, &signed_event).await?;
-            Ok(signed_event)
-        }
-        .await;
-        let signed_event = if keycast_core::signature_audit::enabled() {
-            self.record_signature(&unsigned_event, &request["id"], attempt)
-                .await?
-        } else {
-            attempt?
-        };
+        self.finish_group_signing(group, &signed_event).await?;
         tracing::debug!("Successfully signed event: {}", signed_event.id);
 
         self.spawn_update_activity();
@@ -2412,37 +2402,47 @@ impl Nip46Handler {
             content,
         );
 
-        self.ensure_authorization_active()?;
-        self.validate_group_authorization().await?;
+        let attempt: SignerResult<Event> = async {
+            self.ensure_authorization_active()?;
+            self.validate_group_authorization().await?;
 
-        // Check account status, minor DM gate, and policy permissions before signing
-        self.check_user_sign_gates(&unsigned_event).await?;
-        self.validate_permissions_for_sign(&unsigned_event).await?;
-        // Recheck after the awaits: clock-derived expiry can fall due mid-request.
-        self.ensure_authorization_active()?;
-        let group = self.validate_group_authorization().await?;
+            // Check account status, minor DM gate, and policy permissions before signing
+            self.check_user_sign_gates(&unsigned_event).await?;
+            self.validate_permissions_for_sign(&unsigned_event).await?;
+            // Recheck after the awaits: clock-derived expiry can fall due mid-request.
+            self.ensure_authorization_active()?;
+            let group = self.validate_group_authorization().await?;
 
-        // Sign the event with user keys (CPU-bound, use spawn_blocking)
-        let signed_event = {
-            let keys = self.user_keys.clone();
-            let kind = unsigned_event.kind;
-            let content = unsigned_event.content.clone();
-            let tags = tags.clone();
-            tokio::task::spawn_blocking(move || {
-                EventBuilder::new(kind, &content)
-                    .tags(tags)
-                    .custom_created_at(Timestamp::from(created_at))
-                    .sign_with_keys(&keys)
-            })
-            .await
-            .map_err(|e| SignerError::internal(format!("spawn_blocking failed: {}", e)))?
-            .map_err(|e| {
-                tracing::error!("Failed to sign event: {:?}", e);
-                SignerError::from(e)
-            })?
+            // Sign the event with user keys (CPU-bound, use spawn_blocking)
+            let signed_event = {
+                let keys = self.user_keys.clone();
+                let kind = unsigned_event.kind;
+                let content = unsigned_event.content.clone();
+                let tags = tags.clone();
+                tokio::task::spawn_blocking(move || {
+                    EventBuilder::new(kind, &content)
+                        .tags(tags)
+                        .custom_created_at(Timestamp::from(created_at))
+                        .sign_with_keys(&keys)
+                })
+                .await
+                .map_err(|e| SignerError::internal(format!("spawn_blocking failed: {}", e)))?
+                .map_err(|e| {
+                    tracing::error!("Failed to sign event: {:?}", e);
+                    SignerError::from(e)
+                })?
+            };
+
+            self.finish_group_signing(group, &signed_event).await?;
+            Ok(signed_event)
+        }
+        .await;
+        let signed_event = if keycast_core::signature_audit::enabled() {
+            self.record_signature(&unsigned_event, &request["id"], attempt)
+                .await?
+        } else {
+            attempt?
         };
-
-        self.finish_group_signing(group, &signed_event).await?;
         tracing::debug!("Successfully signed event: {}", signed_event.id);
 
         self.spawn_update_activity();
