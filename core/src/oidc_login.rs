@@ -43,16 +43,22 @@ pub struct OidcSettings {
 
 /// An `https` URL, or `http` only for exactly `localhost` or `127.0.0.1` (any port), for
 /// development. `http://localhost.example.org` is refused.
-pub fn is_allowed_issuer_url(url: &str) -> bool {
-    if url.starts_with("https://") && url.len() > "https://".len() {
-        return true;
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
+pub fn is_allowed_issuer_url(value: &str) -> bool {
+    let Ok(url) = url::Url::parse(value) else {
         return false;
     };
-    let host_and_port = rest.split('/').next().unwrap_or("");
-    let host = host_and_port.split(':').next().unwrap_or("");
-    host == "localhost" || host == "127.0.0.1"
+    // Userinfo (`http://localhost:1@other.host`) hides the real host; never accepted.
+    if !url.username().is_empty() || url.password().is_some() {
+        return false;
+    }
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    match url.scheme() {
+        "https" => true,
+        "http" => host == "localhost" || host == "127.0.0.1",
+        _ => false,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -320,6 +326,10 @@ mod tests {
         );
         assert!(settings(&[("OIDC_ISSUER", "http://id.example.org")]).is_err());
         assert!(settings(&[("OIDC_ISSUER", "http://localhost.example.org")]).is_err());
+        assert!(settings(&[("OIDC_ISSUER", "http://localhost:1@evil.example.com")]).is_err());
+        assert!(settings(&[("OIDC_ISSUER", "https://user@id.example.org")]).is_err());
+        assert!(settings(&[("OIDC_ISSUER", "https://")]).is_err());
+        assert!(!is_allowed_issuer_url("ftp://localhost"));
         assert!(settings(&[("OIDC_ISSUER", "http://localhost:8080")])
             .unwrap()
             .is_some());
