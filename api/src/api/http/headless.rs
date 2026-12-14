@@ -144,7 +144,9 @@ pub async fn headless_register(
         .map_err(|e| HeadlessError::InvalidRequest(format!("Invalid redirect_uri: {:?}", e)))?;
 
     // Validate scope if provided
-    let scope = req.scope.as_deref().unwrap_or("policy:full");
+    let scope = keycast_core::oauth_default_scope::requested_scope(req.scope.as_deref())
+        .map_err(|error| HeadlessError::InvalidRequest(error.to_string()))?;
+    let scope = scope.as_str();
     if scope.starts_with("policy:") {
         let policy_slug = parse_policy_scope(scope)
             .map_err(|e| HeadlessError::InvalidRequest(format!("{:?}", e)))?;
@@ -655,7 +657,9 @@ pub async fn headless_login(
 
     // Store authorization code (10 minute expiry)
     let expires_at = Utc::now() + Duration::minutes(10);
-    let scope = req.scope.as_deref().unwrap_or("policy:full");
+    let scope = keycast_core::oauth_default_scope::requested_scope(req.scope.as_deref())
+        .map_err(|error| HeadlessError::InvalidRequest(error.to_string()))?;
+    let scope = scope.as_str();
 
     let oauth_code_repo = OAuthCodeRepository::new(pool.clone());
     oauth_code_repo
@@ -782,7 +786,9 @@ pub async fn headless_authorize(
 
     // Store authorization code
     let expires_at = Utc::now() + Duration::minutes(10);
-    let scope = req.scope.as_deref().unwrap_or("policy:full");
+    let scope = keycast_core::oauth_default_scope::requested_scope(req.scope.as_deref())
+        .map_err(|error| HeadlessError::InvalidRequest(error.to_string()))?;
+    let scope = scope.as_str();
 
     let oauth_code_repo = OAuthCodeRepository::new(pool.clone());
     oauth_code_repo

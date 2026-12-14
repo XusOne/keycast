@@ -1087,6 +1087,16 @@ fn validate_environment() -> Result<(), String> {
         }
     }
 
+    // The scope an OAuth request without one gets: refuse a malformed value at start rather
+    // than fall back to granting nothing at request time.
+    if let Err(e) = keycast_core::oauth_default_scope::DefaultScope::parse(
+        env::var(keycast_core::oauth_default_scope::OAUTH_DEFAULT_SCOPE_ENV)
+            .ok()
+            .as_deref(),
+    ) {
+        errors.push(Box::leak(e.to_string().into_boxed_str()));
+    }
+
     // Tenant isolation configuration
     let has_allowed_domains = env::var("ALLOWED_TENANT_DOMAINS").is_ok();
     let has_auto_provisioning = env::var("ENABLE_TENANT_AUTO_PROVISIONING")

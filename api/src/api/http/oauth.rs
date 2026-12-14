@@ -960,8 +960,11 @@ pub async fn authorize_get(
     }
 
     // Load policy info from scope for display
-    // Default to "policy:full" if no scope provided (permissive for dev, can tighten later)
-    let scope_str = params.scope.as_deref().unwrap_or("policy:full");
+    // A request without a scope gets the deployment's default (OAUTH_DEFAULT_SCOPE), or is
+    // refused when the deployment has none.
+    let scope_owned = keycast_core::oauth_default_scope::requested_scope(params.scope.as_deref())
+        .map_err(|error| OAuthError::InvalidRequest(error.to_string()))?;
+    let scope_str = scope_owned.as_str();
     let policy_info_json = {
         // Parse policy slug from scope
         let policy_slug = match parse_policy_scope(scope_str) {
