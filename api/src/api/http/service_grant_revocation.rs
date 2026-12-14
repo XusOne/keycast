@@ -1,7 +1,11 @@
 // ABOUTME: Trusted service revokes every signing grant of one account, without deleting it
 // ABOUTME: For an identity provider's membership change: the person left, or was suspended
 
-use axum::{extract::State, http::HeaderMap, Json};
+use axum::{
+    extract::{Path, State},
+    http::HeaderMap,
+    Json,
+};
 use keycast_core::repositories::{OAuthAuthorizationRepository, UserIdentityRepository};
 use nostr_sdk::PublicKey;
 use serde::{Deserialize, Serialize};
@@ -24,6 +28,18 @@ pub struct RevokeGrantsRequest {
     pub subject: Option<String>,
     /// Why, for the audit row (e.g. `member_removed`, `member_suspended`).
     pub reason: Option<String>,
+    /// The organization the caller's membership change concerns, recorded on the audit row.
+    /// Grants do not record an organization, so every grant of the account in this tenant is
+    /// revoked whatever this says.
+    pub org: Option<String>,
+}
+
+/// Body of the per-account form, `POST /api/admin/users/:pubkey/grants/revoke`.
+#[derive(Debug, Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RevokeUserGrantsRequest {
+    pub reason: Option<String>,
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Serialize, PartialEq, Eq)]
@@ -87,12 +103,67 @@ pub async fn revoke_grants_service(
     Json(req): Json<RevokeGrantsRequest>,
 ) -> Result<Json<RevokeGrantsResponse>, ApiError> {
     authorize(&headers)?;
-    let tenant_id = tenant.0.id;
     let target = target(&req)?;
-    let reason = req
-        .reason
-        .as_deref()
-        .map(|r| r.trim().chars().take(64).collect::<String>());
+    revoke(
+        &auth_state,
+        tenant.0.id,
+        target,
+        req.reason.as_deref(),
+        req.org.as_deref(),
+    )
+    .await
+}
+
+/// `POST /api/admin/users/:pubkey/grants/revoke`: the same, naming the account in the path.
+pub async fn revoke_user_grants_service(
+    tenant: crate::api::tenant::TenantExtractor,
+    State(auth_state): State<AuthState>,
+    headers: HeaderMap,
+    Path(pubkey): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<RevokeGrantsResponse>, ApiError> {
+    authorize(&headers)?;
+    let req = parse_user_body(&body)?;
+    let target = target(&RevokeGrantsRequest {
+        pubkey: Some(pubkey),
+        provider: None,
+        subject: None,
+        reason: None,
+        org: None,
+    })?;
+    revoke(
+        &auth_state,
+        tenant.0.id,
+        target,
+        req.reason.as_deref(),
+        req.org.as_deref(),
+    )
+    .await
+}
+
+/// An empty body is no options; anything else must be the JSON object, unknown fields refused.
+fn parse_user_body(body: &[u8]) -> Result<RevokeUserGrantsRequest, ApiError> {
+    if body.iter().all(u8::is_ascii_whitespace) {
+        return Ok(RevokeUserGrantsRequest::default());
+    }
+    serde_json::from_slice(body).map_err(|_| ApiError::bad_request("body must be {org?, reason?}"))
+}
+
+fn bounded_note(value: Option<&str>) -> Option<String> {
+    value
+        .map(|v| v.trim().chars().take(64).collect::<String>())
+        .filter(|v| !v.is_empty())
+}
+
+async fn revoke(
+    auth_state: &AuthState,
+    tenant_id: i64,
+    target: Target,
+    reason: Option<&str>,
+    org: Option<&str>,
+) -> Result<Json<RevokeGrantsResponse>, ApiError> {
+    let reason = bounded_note(reason);
+    let org = bounded_note(org);
     let pool = auth_state.state.db.clone();
 
     let pubkey = match &target {
@@ -129,11 +200,12 @@ pub async fn revoke_grants_service(
     }
 
     record_audit(
-        &auth_state,
+        auth_state,
         tenant_id,
         &pubkey,
         revoked.len(),
         reason.as_deref(),
+        org.as_deref(),
     )
     .await;
     tracing::info!(
@@ -155,6 +227,7 @@ async fn record_audit(
     pubkey: &str,
     revoked: usize,
     reason: Option<&str>,
+    org: Option<&str>,
 ) {
     use keycast_core::repositories::{AdminAuditEventRecord, AdminAuditEventRepository};
     let audit_repo = AdminAuditEventRepository::new(auth_state.state.db.clone());
@@ -166,7 +239,7 @@ async fn record_audit(
             target_resource_type: "user".to_string(),
             target_resource_id: Some(pubkey.to_string()),
             target_client_id: None,
-            metadata_json: serde_json::json!({ "revoked": revoked, "reason": reason }),
+            metadata_json: serde_json::json!({ "revoked": revoked, "reason": reason, "org": org }),
         })
         .await
     {
@@ -188,6 +261,7 @@ mod tests {
             provider: provider.map(str::to_string),
             subject: subject.map(str::to_string),
             reason: None,
+            org: None,
         }
     }
 
@@ -215,6 +289,29 @@ mod tests {
         ] {
             assert!(target(&bad).is_err(), "{bad:?}");
         }
+    }
+
+    #[test]
+    fn notes_are_trimmed_bounded_and_empty_ones_dropped() {
+        assert_eq!(
+            bounded_note(Some("  member_removed ")),
+            Some("member_removed".to_string())
+        );
+        assert_eq!(bounded_note(Some("   ")), None);
+        assert_eq!(bounded_note(None), None);
+        assert_eq!(bounded_note(Some(&"x".repeat(100))).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn the_per_account_body_is_optional_and_strict() {
+        for empty in [&b""[..], b"  \n", b"{}"] {
+            let req = parse_user_body(empty).unwrap();
+            assert!(req.org.is_none() && req.reason.is_none());
+        }
+        let full = parse_user_body(br#"{"org":"org-1","reason":"member_removed"}"#).unwrap();
+        assert_eq!(full.org.as_deref(), Some("org-1"));
+        assert!(parse_user_body(br#"{"pubkey":"x"}"#).is_err());
+        assert!(parse_user_body(b"not json").is_err());
     }
 
     #[test]

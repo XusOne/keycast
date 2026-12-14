@@ -394,6 +394,10 @@ pub fn api_routes(
             post(service_grant_revocation::revoke_grants_service),
         )
         .route(
+            "/admin/users/:pubkey/grants/revoke",
+            post(service_grant_revocation::revoke_user_grants_service),
+        )
+        .route(
             "/admin/create-minor-account",
             post(service_provisioning::create_minor_account),
         )

@@ -21,8 +21,19 @@ or, naming the account by a linked sign-in identity (`user_identities`):
 {"provider": "<provider name>", "subject": "<provider subject>", "reason": "member_suspended"}
 ```
 
-Exactly one of `pubkey`, or `provider` with `subject`. `reason` is optional, at most 64
-characters, and goes to the audit row only.
+Exactly one of `pubkey`, or `provider` with `subject`. `reason` and `org` are optional, at
+most 64 characters each, and go to the audit row only.
+
+The same, naming the account in the path (body optional):
+
+```
+POST /api/admin/users/<64-character hex>/grants/revoke
+{"org": "<the identity provider's organization id>", "reason": "member_removed"}
+```
+
+Grants do not record an organization, so `org` does not narrow what is revoked: every active
+grant of the account in the request's tenant is revoked. A deployment whose tenant serves one
+organization gets exactly that organization's grants.
 
 ## Authentication
 
