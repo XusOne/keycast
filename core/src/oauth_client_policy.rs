@@ -43,6 +43,22 @@ impl ClientPolicyLimits {
         })
     }
 
+    /// Whether a route that creates a grant without naming a registered client (bunker
+    /// creation, nostr-login) may do so with this policy slug (`None`: no policy).
+    /// Under registered-clients-only such routes are closed; under a policy list the slug
+    /// must be listed (no policy is refused).
+    pub fn clientless_grant_allowed(&self, slug: Option<&str>) -> Result<(), &'static str> {
+        if self.registered_clients_only {
+            return Err("only registered clients may be granted access on this server");
+        }
+        match (&self.allowed_policies, slug) {
+            (None, _) => Ok(()),
+            (Some(_), None) => Err("a grant must name a policy this server offers"),
+            (Some(_), Some(slug)) if self.policy_allowed(slug) => Ok(()),
+            (Some(_), Some(_)) => Err("this policy is not offered by this server"),
+        }
+    }
+
     /// Whether a grant may name this policy slug.
     pub fn policy_allowed(&self, slug: &str) -> bool {
         self.allowed_policies
@@ -61,6 +77,22 @@ mod tests {
         assert!(!limits.registered_clients_only);
         assert!(limits.policy_allowed("full"));
         assert_eq!(limits, ClientPolicyLimits::parse(Some("true"), Some(" , ")));
+    }
+
+    #[test]
+    fn routes_without_a_registered_client_follow_both_limits() {
+        let open = ClientPolicyLimits::parse(None, None);
+        assert!(open.clientless_grant_allowed(None).is_ok());
+        assert!(open.clientless_grant_allowed(Some("full")).is_ok());
+        let listed = ClientPolicyLimits::parse(None, Some("relay-auth"));
+        assert!(listed.clientless_grant_allowed(Some("relay-auth")).is_ok());
+        assert!(listed.clientless_grant_allowed(Some("full")).is_err());
+        assert!(listed.clientless_grant_allowed(None).is_err());
+        let registered = ClientPolicyLimits::parse(Some("on"), None);
+        assert!(registered
+            .clientless_grant_allowed(Some("relay-auth"))
+            .is_err());
+        assert!(registered.clientless_grant_allowed(None).is_err());
     }
 
     #[test]

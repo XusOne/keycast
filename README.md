@@ -256,8 +256,8 @@ Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --b
 
 | Variable | Default | Description |
 |----------|---------|-------------|
-| `OAUTH_REGISTERED_CLIENTS_ONLY` | *(off)* | `on`: `/api/oauth/authorize` (GET and the approval POST) accepts only client ids registered for the tenant (`registered_clients`), with a redirect URI they list. Off: any client id may ask, as before |
-| `OAUTH_ALLOWED_POLICIES` | *(all)* | Comma-separated policy slugs a grant may name. A request for another policy is refused before consent and at code exchange (headless and social flows included). Unset: every policy |
+| `OAUTH_REGISTERED_CLIENTS_ONLY` | *(off)* | `on`: grants go only to client ids registered for the tenant (`registered_clients`), with a redirect URI they list: checked on `/api/oauth/authorize` (GET and the approval POST) and at code exchange (`/api/oauth/token`, which redeems the codes of the authorize, headless and social flows). Routes that create a grant without a registered client are refused: `POST /api/user/bunker/create` and `POST /api/oauth/connect` (nostr-login). Off: any client id may ask, as before |
+| `OAUTH_ALLOWED_POLICIES` | *(all)* | Comma-separated policy slugs a grant may name. Another policy, or none, is refused before consent, on the approval POST, at code exchange, on `POST /api/user/bunker/create` (its `policy_slug`) and on `POST /api/oauth/connect` (which names none). Grants made before the list was set keep their policy, including through refresh-token rotation, until revoked. Unset: every policy |
 
 ### Multi-tenancy
 

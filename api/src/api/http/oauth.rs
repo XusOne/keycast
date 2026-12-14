@@ -3202,6 +3202,10 @@ async fn handle_authorization_code_grant(
         ));
     }
 
+    // Codes from every flow (authorize, headless, social) are redeemed here: with
+    // OAUTH_REGISTERED_CLIENTS_ONLY=on the client must be registered with this redirect.
+    ensure_registered_client(pool, &client_id, &stored_redirect_uri, tenant_id).await?;
+
     // PKCE validation (if code_challenge was provided during authorization)
     if let Some(challenge) = code_challenge {
         let method = code_challenge_method.as_deref().unwrap_or("plain");
@@ -4839,6 +4843,11 @@ pub async fn connect_post(
         )
         .into_response());
     }
+
+    // A nostr-login grant names no registered client and no policy.
+    keycast_core::oauth_client_policy::ClientPolicyLimits::from_env()
+        .clientless_grant_allowed(None)
+        .map_err(|message| OAuthError::InvalidRequest(message.to_string()))?;
 
     // Extract user public key from JWT token in Authorization header
     let user_pubkey = super::auth::extract_user_for_authorization_management(&headers, tenant_id)
