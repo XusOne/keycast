@@ -86,6 +86,7 @@ export const AVAILABLE_PERMISSIONS = [
     "challenge_actions",
     "content_filter",
     "encrypt_to_self",
+    "tag_constraints",
 ];
 
 // Keep enforcement types registered while management creation is held for rollout.
@@ -105,6 +106,15 @@ export type AllowedKindsConfig = {
     sign: number[] | null;
     encrypt: number[] | null;
     decrypt: number[] | null;
+};
+
+export type TagConstraintsConfig = {
+    rules: {
+        kinds: number[];
+        tag: string;
+        allowed: string[];
+        required?: boolean;
+    }[];
 };
 
 export type ContentFilterConfig = {

@@ -4,17 +4,19 @@ pub mod content_filter;
 pub mod decrypt_only;
 pub mod encrypt_to_self;
 pub mod full_access;
+pub mod tag_constraints;
 
 use serde::Serialize;
 
 /// The list of available permissions
-pub static AVAILABLE_PERMISSIONS: [&str; 6] = [
+pub static AVAILABLE_PERMISSIONS: [&str; 7] = [
     "allowed_kinds",
     "challenge_actions",
     "content_filter",
     "decrypt_only",
     "encrypt_to_self",
     "full_access",
+    "tag_constraints",
 ];
 
 /// User-friendly description of a permission for display on authorization pages
