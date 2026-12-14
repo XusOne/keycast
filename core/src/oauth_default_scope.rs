@@ -53,13 +53,15 @@ impl DefaultScope {
     }
 
     /// The scope a request gets: its own when it names one, else this default.
+    ///
+    /// A scope that is present but blank is passed through as it came (it fails later, at
+    /// the token exchange, as before), except under [`Self::Required`], which refuses it.
     pub fn resolve(&self, requested: Option<&str>) -> Result<String, ScopeRequired> {
-        match requested.map(str::trim).filter(|scope| !scope.is_empty()) {
-            Some(scope) => Ok(scope.to_string()),
-            None => match self {
-                Self::Policy(scope) => Ok(scope.clone()),
-                Self::Required => Err(ScopeRequired),
-            },
+        match (requested, self) {
+            (Some(scope), Self::Required) if scope.trim().is_empty() => Err(ScopeRequired),
+            (Some(scope), _) => Ok(scope.to_string()),
+            (None, Self::Policy(scope)) => Ok(scope.clone()),
+            (None, Self::Required) => Err(ScopeRequired),
         }
     }
 }
@@ -102,6 +104,14 @@ mod tests {
             setting.resolve(Some("policy:social")).unwrap(),
             "policy:social"
         );
+    }
+
+    #[test]
+    fn a_blank_scope_passes_through_unless_a_scope_is_required() {
+        let unset = DefaultScope::parse(None).unwrap();
+        assert_eq!(unset.resolve(Some("")).unwrap(), "");
+        assert_eq!(unset.resolve(Some("  ")).unwrap(), "  ");
+        assert_eq!(unset.resolve(None).unwrap(), "policy:full");
     }
 
     #[test]
