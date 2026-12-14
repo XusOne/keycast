@@ -277,14 +277,21 @@ impl HttpRpcHandler {
         true
     }
 
+    /// The answer for an authorization with no permissions: allowed, unless
+    /// `REQUIRE_AUTHORIZATION_POLICY=on`, when a grant without a policy allows nothing.
+    fn empty_permissions_result(&self) -> Result<(), HandlerError> {
+        empty_permissions_result_when(keycast_core::env_config::empty_permissions_allow_all())
+    }
+
     /// Validate signing permission against cached policy rules (no DB hit)
     ///
     /// Returns Ok(()) if signing is allowed, Err if denied.
     /// Uses AND logic: ALL permissions must allow for the operation to proceed.
     pub fn validate_sign_permission(&self, event: &UnsignedEvent) -> Result<(), HandlerError> {
-        // Empty permissions = full access (permissive default)
+        // Empty permissions = full access (permissive default), unless the deployment
+        // requires a policy on every grant.
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
         // All permissions must allow (defense-in-depth)
@@ -307,7 +314,7 @@ impl HttpRpcHandler {
         payload: &[u8],
     ) -> Result<(), HandlerError> {
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
         let allowed = self
@@ -329,7 +336,7 @@ impl HttpRpcHandler {
         recipient: &PublicKey,
     ) -> Result<(), HandlerError> {
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
         let allowed = self
@@ -351,7 +358,7 @@ impl HttpRpcHandler {
         sender: &PublicKey,
     ) -> Result<(), HandlerError> {
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
         let allowed = self
@@ -728,6 +735,14 @@ impl HttpRpcHandler {
     }
 }
 
+fn empty_permissions_result_when(allow_all: bool) -> Result<(), HandlerError> {
+    if allow_all {
+        Ok(())
+    } else {
+        Err(HandlerError::PermissionDenied)
+    }
+}
+
 /// Cache type for HTTP RPC handlers
 /// Uses the same CacheKey as SigningSession for bunker_pubkey lookups
 pub type HttpHandlerCache = Cache<CacheKey, Arc<HttpRpcHandler>>;
@@ -765,6 +780,23 @@ pub async fn insert_handler_dual_key(cache: &HttpHandlerCache, handler: Arc<Http
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_grant_without_permissions_allows_all_only_while_no_policy_is_required() {
+        assert!(empty_permissions_result_when(true).is_ok());
+        assert!(matches!(
+            empty_permissions_result_when(false),
+            Err(HandlerError::PermissionDenied)
+        ));
+        assert!(empty_permissions_result_when(
+            keycast_core::env_config::empty_permissions_allow_all_when(false)
+        )
+        .is_ok());
+        assert!(empty_permissions_result_when(
+            keycast_core::env_config::empty_permissions_allow_all_when(true)
+        )
+        .is_err());
+    }
 
     #[tokio::test]
     async fn nip04_decrypt_rejects_content_with_a_malformed_iv() {

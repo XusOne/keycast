@@ -252,6 +252,12 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 
 Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --bin keycast --features aws`. The key needs `kms:Encrypt`, `kms:Decrypt`, and `kms:DescribeKey`.
 
+### Grant policies
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `REQUIRE_AUTHORIZATION_POLICY` | *(off)* | `on`: a grant with no policy, or with a policy that has no permissions, allows nothing (signing, encryption and decryption are refused on HTTP RPC and NIP-46), and `POST /api/user/bunker/create` without a `policy_slug` naming an existing policy is refused (400). Off keeps the historical default: no policy allows all |
+
 ### Multi-tenancy
 
 | Variable | Default | Description |

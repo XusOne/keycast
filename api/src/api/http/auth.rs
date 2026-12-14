@@ -1789,6 +1789,13 @@ pub async fn create_bunker(
     } else {
         None
     };
+    // A deployment that requires a policy on every grant refuses a bunker without one,
+    // including one whose slug names no policy.
+    if policy_id.is_none() && keycast_core::env_config::authorization_policy_required() {
+        return Err(AuthError::BadRequest(
+            "policy_slug naming an existing policy is required".to_string(),
+        ));
+    }
 
     // Derive bunker key using HKDF with secret_hash as entropy (privacy: bunker_pubkey ≠ user_pubkey)
     // The bunker key is derived at runtime - not stored in DB - avoiding extra KMS roundtrips

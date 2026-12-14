@@ -764,9 +764,10 @@ impl Nip46Handler {
             auth.permissions(&self.pool, self.tenant_id).await?
         };
 
-        // If no permissions configured, allow all (backward compatibility)
+        // If no permissions configured, allow all (backward compatibility), unless the
+        // deployment requires a policy on every grant (REQUIRE_AUTHORIZATION_POLICY=on).
         if permissions.is_empty() {
-            return Ok(());
+            return empty_permissions_outcome();
         }
 
         // Convert and validate - ALL permissions must pass (AND logic)
@@ -828,9 +829,10 @@ impl Nip46Handler {
             auth.permissions(&self.pool, self.tenant_id).await?
         };
 
-        // If no permissions configured, allow all (backward compatibility)
+        // If no permissions configured, allow all (backward compatibility), unless the
+        // deployment requires a policy on every grant (REQUIRE_AUTHORIZATION_POLICY=on).
         if permissions.is_empty() {
-            return Ok(());
+            return empty_permissions_outcome();
         }
 
         let user_pubkey = self.user_keys.public_key();
@@ -877,9 +879,10 @@ impl Nip46Handler {
             auth.permissions(&self.pool, self.tenant_id).await?
         };
 
-        // If no permissions configured, allow all (backward compatibility)
+        // If no permissions configured, allow all (backward compatibility), unless the
+        // deployment requires a policy on every grant (REQUIRE_AUTHORIZATION_POLICY=on).
         if permissions.is_empty() {
-            return Ok(());
+            return empty_permissions_outcome();
         }
 
         let user_pubkey = self.user_keys.public_key();
@@ -1338,6 +1341,18 @@ async fn invalidate_authorization_caches(
 ) {
     lookup.invalidate(bunker_pubkey).await;
     handlers.invalidate(bunker_pubkey).await;
+}
+
+/// The answer for an authorization with no permissions: allowed, unless
+/// `REQUIRE_AUTHORIZATION_POLICY=on`, when a grant without a policy allows nothing.
+fn empty_permissions_outcome() -> SignerResult<()> {
+    if keycast_core::env_config::empty_permissions_allow_all() {
+        Ok(())
+    } else {
+        Err(SignerError::permission_denied(
+            "this authorization has no policy, and the deployment requires one",
+        ))
+    }
 }
 
 fn invalidate_all_authorization_caches(
