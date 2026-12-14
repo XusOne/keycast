@@ -1340,6 +1340,34 @@ async fn invalidate_authorization_caches(
     handlers.invalidate(bunker_pubkey).await;
 }
 
+/// Mark a cached handler revoked on this instance. A handler that is not cached is loaded
+/// from the database on the next request, as revoked.
+async fn mark_cached_authorization_revoked(
+    lookup: &AuthorizationLookup,
+    handlers: &Cache<String, Nip46Handler>,
+    bunker_pubkey: &str,
+) {
+    lookup.invalidate(bunker_pubkey).await;
+    if let Some(handler) = handlers.get(bunker_pubkey).await {
+        let mut updated = handler.clone();
+        updated.status = HandlerStatus::Revoked;
+        updated.tombstone_at = Some(Utc::now());
+        handlers.insert(bunker_pubkey.to_string(), updated).await;
+    }
+}
+
+/// Tell every instance to drop its cached handler for a revoked authorization. The bunker
+/// key may be owned, and its handler cached, on another instance; there the next request
+/// reloads the authorization from the database, where it is revoked.
+async fn broadcast_revocation(
+    coordinator: &ClusterCoordinator,
+    bunker_pubkey: &str,
+) -> Result<(), cluster_hashring::Error> {
+    coordinator
+        .publish_authorization_invalidation(bunker_pubkey)
+        .await
+}
+
 fn invalidate_all_authorization_caches(
     lookup: &AuthorizationLookup,
     handlers: &Cache<String, Nip46Handler>,
@@ -1657,14 +1685,23 @@ impl UnifiedSigner {
                         }
                         AuthorizationCommand::Remove { bunker_pubkey } => {
                             tracing::debug!("Marking authorization as revoked: {}", bunker_pubkey);
-                            lookup_clone.invalidate(&bunker_pubkey).await;
-                            if let Some(handler) = handlers_clone.get(&bunker_pubkey).await {
-                                let mut updated = handler.clone();
-                                updated.status = HandlerStatus::Revoked;
-                                updated.tombstone_at = Some(Utc::now());
-                                handlers_clone.insert(bunker_pubkey.clone(), updated).await;
-                            }
-                            // If not in cache, next request will load from DB as revoked
+                            mark_cached_authorization_revoked(
+                                &lookup_clone,
+                                &handlers_clone,
+                                &bunker_pubkey,
+                            )
+                            .await;
+                            let coordinator = coordinator_clone.clone();
+                            tokio::spawn(async move {
+                                if let Err(error) =
+                                    broadcast_revocation(&coordinator, &bunker_pubkey).await
+                                {
+                                    tracing::warn!(
+                                        error = %error,
+                                        "Failed to publish revocation to the cluster; other instances keep a cached handler until it expires"
+                                    );
+                                }
+                            });
                         }
                         AuthorizationCommand::ReloadAll => {
                             // No-op with lazy loading - cache is populated on-demand
@@ -3342,5 +3379,94 @@ mod tests {
         .await
         .expect("activity count");
         assert_eq!(count, 2);
+    }
+}
+
+#[cfg(test)]
+mod revocation_broadcast_tests {
+    use super::*;
+    use sqlx::postgres::PgPoolOptions;
+
+    fn cached_handler() -> (String, Nip46Handler) {
+        let pool = PgPoolOptions::new()
+            .connect_lazy("postgres://unused:unused@127.0.0.1:1/unused")
+            .expect("lazy pool");
+        let bunker = Keys::generate();
+        let bunker_pubkey = bunker.public_key().to_hex();
+        let handler =
+            Nip46Handler::new_for_test(bunker, Keys::generate(), "hash".into(), 1, 1, true, pool);
+        (bunker_pubkey, handler)
+    }
+
+    #[tokio::test]
+    async fn a_local_revocation_tombstones_the_cached_handler() {
+        let lookup = AuthorizationLookup::with_config(8, Duration::from_secs(30), 2);
+        let handlers: Cache<String, Nip46Handler> = Cache::builder().max_capacity(8).build();
+        let (bunker_pubkey, handler) = cached_handler();
+        handlers.insert(bunker_pubkey.clone(), handler).await;
+
+        mark_cached_authorization_revoked(&lookup, &handlers, &bunker_pubkey).await;
+
+        let cached = handlers.get(&bunker_pubkey).await.expect("tombstone stays");
+        assert_eq!(cached.status, HandlerStatus::Revoked);
+        assert!(cached.tombstone_at.is_some());
+    }
+
+    #[tokio::test]
+    async fn revoking_an_uncached_authorization_caches_nothing() {
+        let lookup = AuthorizationLookup::with_config(8, Duration::from_secs(30), 2);
+        let handlers: Cache<String, Nip46Handler> = Cache::builder().max_capacity(8).build();
+        mark_cached_authorization_revoked(&lookup, &handlers, "absent").await;
+        assert!(handlers.get("absent").await.is_none());
+    }
+
+    /// Two instances share Redis. Instance B owns the bunker key and has its handler cached;
+    /// the revocation arrives on instance A. B must drop the handler, so its next request
+    /// reloads the authorization from the database, where it is revoked.
+    #[tokio::test]
+    #[ignore = "requires Redis via TEST_REDIS_URL or local Redis on localhost:16379"]
+    async fn a_revocation_on_one_instance_drops_the_handler_cached_on_another() {
+        let redis_url = std::env::var("TEST_REDIS_URL")
+            .unwrap_or_else(|_| "redis://localhost:16379".to_string());
+        let prefix = format!("test-revocation-{}", uuid::Uuid::new_v4());
+        let coordinator_a = ClusterCoordinator::start_with_prefix(&redis_url, Some(&prefix))
+            .await
+            .expect("instance A");
+        let coordinator_b = ClusterCoordinator::start_with_prefix(&redis_url, Some(&prefix))
+            .await
+            .expect("instance B");
+        let mut events_b = coordinator_b.subscribe();
+
+        let lookup_a = AuthorizationLookup::with_config(8, Duration::from_secs(30), 2);
+        let handlers_a: Cache<String, Nip46Handler> = Cache::builder().max_capacity(8).build();
+        let lookup_b = AuthorizationLookup::with_config(8, Duration::from_secs(30), 2);
+        let handlers_b: Cache<String, Nip46Handler> = Cache::builder().max_capacity(8).build();
+        let (bunker_pubkey, handler) = cached_handler();
+        handlers_b.insert(bunker_pubkey.clone(), handler).await;
+
+        // Instance A handles the Remove command.
+        mark_cached_authorization_revoked(&lookup_a, &handlers_a, &bunker_pubkey).await;
+        broadcast_revocation(&coordinator_a, &bunker_pubkey)
+            .await
+            .expect("publish");
+
+        // Instance B's cluster listener applies what it receives.
+        let received = tokio::time::timeout(Duration::from_secs(2), async {
+            loop {
+                if let MembershipEvent::AuthorizationInvalidated(key) =
+                    events_b.recv().await.expect("channel open")
+                {
+                    break key;
+                }
+            }
+        })
+        .await
+        .expect("invalidation reaches instance B");
+        assert_eq!(received, bunker_pubkey);
+        invalidate_authorization_caches(&lookup_b, &handlers_b, &received).await;
+        assert!(handlers_b.get(&bunker_pubkey).await.is_none());
+
+        coordinator_a.shutdown().await.expect("shutdown A");
+        coordinator_b.shutdown().await.expect("shutdown B");
     }
 }
