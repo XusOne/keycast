@@ -1087,6 +1087,11 @@ fn validate_environment() -> Result<(), String> {
         }
     }
 
+    // Sign-in through an OpenID Connect issuer: refuse a half-configured one at start.
+    if let Err(e) = keycast_core::oidc_login::OidcSettings::from_env() {
+        errors.push(Box::leak(e.to_string().into_boxed_str()));
+    }
+
     // Tenant isolation configuration
     let has_allowed_domains = env::var("ALLOWED_TENANT_DOMAINS").is_ok();
     let has_auto_provisioning = env::var("ENABLE_TENANT_AUTO_PROVISIONING")

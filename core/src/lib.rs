@@ -17,6 +17,7 @@ pub mod nip04;
 pub mod nip44;
 pub mod nip59;
 pub mod oauth_scopes;
+pub mod oidc_login;
 pub mod panic_scope;
 pub mod password_policy;
 pub mod repositories;

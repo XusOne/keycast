@@ -10,6 +10,7 @@ pub mod handlers;
 pub mod key_egress_limiter;
 pub mod login_attempt_limiter;
 pub mod nip98;
+pub mod oidc_identity;
 pub mod redis;
 mod replay_reservation;
 pub mod social_identity;

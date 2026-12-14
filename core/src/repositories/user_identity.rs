@@ -87,6 +87,86 @@ impl UserIdentityRepository {
         .map_err(Into::into)
     }
 
+    /// The account linked to an OpenID Connect subject (`provider` is `oidc:<id>`), recording
+    /// this sign-in and the claims the deployment keeps. `None` when no account is linked.
+    pub async fn sign_in_oidc(
+        &self,
+        tenant_id: i64,
+        provider: &str,
+        subject: &str,
+        claims: &serde_json::Value,
+    ) -> Result<Option<String>, RepositoryError> {
+        sqlx::query_scalar(
+            "UPDATE user_identities SET last_login_at = NOW(), claims = $4
+             WHERE tenant_id = $1 AND provider = $2 AND subject = $3
+             RETURNING user_pubkey",
+        )
+        .bind(tenant_id)
+        .bind(provider)
+        .bind(subject)
+        .bind(claims)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
+    /// Create an account for an OpenID Connect subject: a user with no email and no password,
+    /// its encrypted key, and the identity link, in one transaction. `false` when another
+    /// request linked the subject first (the caller signs in to that account instead).
+    pub async fn create_oidc_account(
+        &self,
+        tenant_id: i64,
+        pubkey: &str,
+        encrypted_secret: &[u8],
+        provider: &str,
+        subject: &str,
+        claims: &serde_json::Value,
+    ) -> Result<bool, RepositoryError> {
+        let mut tx = self.pool.begin().await?;
+        let now = Utc::now();
+        sqlx::query(
+            "INSERT INTO users (pubkey, tenant_id, email, password_hash, email_verified,
+                                created_at, updated_at)
+             VALUES ($1, $2, NULL, NULL, false, $3, $3)",
+        )
+        .bind(pubkey)
+        .bind(tenant_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "INSERT INTO personal_keys (user_pubkey, encrypted_secret_key, tenant_id,
+                                        created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $4)",
+        )
+        .bind(pubkey)
+        .bind(encrypted_secret)
+        .bind(tenant_id)
+        .bind(now)
+        .execute(&mut *tx)
+        .await?;
+        let linked: Option<i64> = sqlx::query_scalar(
+            "INSERT INTO user_identities (tenant_id, user_pubkey, provider, subject, claims,
+                                          created_at, last_login_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $6)
+             ON CONFLICT (tenant_id, provider, subject) DO NOTHING
+             RETURNING id",
+        )
+        .bind(tenant_id)
+        .bind(pubkey)
+        .bind(provider)
+        .bind(subject)
+        .bind(claims)
+        .bind(now)
+        .fetch_optional(&mut *tx)
+        .await?;
+        if linked.is_none() {
+            return Ok(false);
+        }
+        tx.commit().await?;
+        Ok(true)
+    }
+
     /// Record a sign-in through an already linked subject.
     ///
     /// Keeps the last email the provider reported when it sent one.

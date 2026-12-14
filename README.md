@@ -252,6 +252,22 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 
 Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --bin keycast --features aws`. The key needs `kms:Encrypt`, `kms:Decrypt`, and `kms:DescribeKey`.
 
+### Sign-in through an OpenID Connect issuer
+
+Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` sends the person to the issuer (code flow, PKCE S256, `state`, `nonce`), and `GET /api/oidc/callback` redeems the code, verifies the RS256 ID token against the issuer's JWKS (issuer, audience, expiry, issue time, nonce), maps the subject to an account and sets the session cookie. A first sign-in creates an account with a fresh key and no email; identities are stored as provider `oidc:<OIDC_PROVIDER_ID>`, so they never merge with other accounts by email. A half-configured issuer stops the server at start.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OIDC_ISSUER` | *(off)* | Issuer URL (https); discovery is read from `<issuer>/.well-known/openid-configuration` and must name the same issuer |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | — | This server's confidential client at the issuer (`client_secret_basic`) |
+| `OIDC_REDIRECT_URI` | — | This server's `https://<host>/api/oidc/callback`, as registered at the issuer |
+| `OIDC_PROVIDER_ID` | `oidc` | Short name (a-z, 0-9, `_`, `-`; up to 32) |
+| `OIDC_SCOPES` | `openid` | Space-separated; `openid` is always included |
+| `OIDC_SUBJECT_CLAIM` | `sub` | The string claim that identifies the person |
+| `OIDC_REQUIRED_CLAIMS` | *(none)* | Comma-separated claims that must be present and non-empty, else the sign-in is refused |
+| `OIDC_RECORDED_CLAIMS` | *(none)* | Comma-separated claims kept on the identity (`user_identities.claims`) at each sign-in |
+| `OIDC_DISPLAY_NAME` | `Single sign-on` | Name for the sign-in button |
+
 ### Multi-tenancy
 
 | Variable | Default | Description |

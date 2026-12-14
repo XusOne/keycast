@@ -12,8 +12,8 @@ use tower::{timeout::error::Elapsed, ServiceBuilder};
 
 use crate::api::http::{
     admin, ap, atproto, atproto_oauth, auth, claim, email_marketing, expensive_work, headless,
-    metrics, nostr_rpc, oauth, oauth_device, og_diviner, policies, retention, service_deletion,
-    service_provisioning, social_login, teams,
+    metrics, nostr_rpc, oauth, oauth_device, og_diviner, oidc_login, policies, retention,
+    service_deletion, service_provisioning, social_login, teams,
 };
 use crate::email_delivery::EmailDeliveryService;
 use crate::state::KeycastState;
@@ -485,6 +485,28 @@ pub fn api_routes(
         .route("/teams/:id/policies", post(teams::add_policy))
         .with_state(pool.clone());
 
+    // Sign-in through a configured OpenID Connect issuer (OIDC_ISSUER). Browser redirects
+    // only; no CORS. Absent when no issuer is configured.
+    let oidc_routes = match keycast_core::oidc_login::OidcSettings::from_env() {
+        Ok(Some(settings)) => {
+            let provider = Arc::new(crate::oidc_identity::OidcProvider::new(
+                settings,
+                Arc::new(crate::oidc_identity::HttpOidcRemote::default()),
+            ));
+            Router::new()
+                .route("/oidc/login", get(oidc_login::oidc_login))
+                .route("/oidc/callback", get(oidc_login::oidc_callback))
+                .layer(axum::Extension(provider))
+                .with_state(auth_state.clone())
+        }
+        Ok(None) => Router::new(),
+        Err(error) => {
+            // Refused at start by the configuration check; never served half-configured.
+            tracing::error!(%error, "OIDC sign-in disabled: invalid configuration");
+            Router::new()
+        }
+    };
+
     // Combine routes
     // First-party routes have restricted CORS (prevent phishing)
     // Authenticated routes have restricted CORS (need cookies)
@@ -532,6 +554,7 @@ pub fn api_routes(
         .merge(service_admin_routes) // Service-token admin routes (no CORS, server-to-server)
         .merge(batch_lookup_route) // Service-token route with a documented 1,000-email contract
         .merge(email_marketing_routes) // Service-token routes for the consent sync worker
+        .merge(oidc_routes) // Browser redirects to and from the configured OIDC issuer
         .merge(claim_routes.layer(public_cors.clone())) // Public - claim preloaded accounts
         .merge(metrics_route.layer(public_cors.clone())) // Public - Prometheus metrics
         .merge(docs_route.layer(public_cors.clone()))
