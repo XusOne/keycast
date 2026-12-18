@@ -3337,7 +3337,12 @@ async fn handle_authorization_code_grant(
         // Resolve the email before claiming the code so a lookup failure leaves it immediately
         // redeemable.
         let user_repo = UserRepository::new(pool.clone());
-        let email = user_repo.get_email(&user_pubkey, tenant_id).await?;
+        // An account created by an OpenID Connect sign-in has no email: its token carries none,
+        // as the refresh grant already does for such an account.
+        let email = user_repo
+            .find_email(&user_pubkey, tenant_id)
+            .await?
+            .unwrap_or_default();
 
         // Claim, but do not delete, the exchange code. Downstream failures release this claim so
         // the same code can retry.

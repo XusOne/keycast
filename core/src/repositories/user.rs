@@ -2093,6 +2093,23 @@ impl UserRepository {
     }
 
     /// Get user's email (for token exchange).
+    /// The account's email, or `None` for an account that has none (one created by an OpenID
+    /// Connect sign-in has no email and no password).
+    pub async fn find_email(
+        &self,
+        pubkey: &str,
+        tenant_id: i64,
+    ) -> Result<Option<String>, RepositoryError> {
+        sqlx::query_scalar::<_, Option<String>>(
+            "SELECT email FROM users WHERE pubkey = $1 AND tenant_id = $2",
+        )
+        .bind(pubkey)
+        .bind(tenant_id)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     pub async fn get_email(&self, pubkey: &str, tenant_id: i64) -> Result<String, RepositoryError> {
         sqlx::query_scalar("SELECT email FROM users WHERE pubkey = $1 AND tenant_id = $2")
             .bind(pubkey)
