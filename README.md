@@ -252,6 +252,12 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 
 Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --bin keycast --features aws`. The key needs `kms:Encrypt`, `kms:Decrypt`, and `kms:DescribeKey`.
 
+### OAuth
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OAUTH_DEFAULT_SCOPE` | `policy:full` | The policy an authorization request gets when it names no `scope`: `policy:<slug>`, or `none` to refuse such requests (`invalid_request`) so every app must name a policy. A malformed value stops the server at start |
+
 ### Multi-tenancy
 
 | Variable | Default | Description |

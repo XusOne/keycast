@@ -1043,6 +1043,19 @@ async fn cache_control_middleware(request: Request<Body>, next: Next) -> Respons
     response
 }
 
+/// The scope an OAuth request without one gets (`OAUTH_DEFAULT_SCOPE`): refuse a malformed
+/// value at start rather than fall back to granting nothing at request time. Kept apart from
+/// `validate_environment`, which the image acceptance contract compiles on its own.
+fn validate_oauth_settings() -> Result<(), String> {
+    keycast_core::oauth_default_scope::DefaultScope::parse(
+        env::var(keycast_core::oauth_default_scope::OAUTH_DEFAULT_SCOPE_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())
+}
+
 /// Validate required environment variables at startup
 fn validate_environment() -> Result<(), String> {
     let mut errors = Vec::new();
@@ -1261,6 +1274,10 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
 
     // Validate environment variables before proceeding
     if let Err(e) = validate_environment() {
+        eprintln!("\n❌ Configuration Error:\n{}\n", e);
+        std::process::exit(1);
+    }
+    if let Err(e) = validate_oauth_settings() {
         eprintln!("\n❌ Configuration Error:\n{}\n", e);
         std::process::exit(1);
     }
