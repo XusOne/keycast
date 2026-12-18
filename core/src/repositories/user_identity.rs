@@ -503,3 +503,31 @@ async fn insert_identity(
     .await?;
     Ok(inserted.is_some())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::repositories::UserRepository;
+
+    // An OpenID Connect account has no email; reading it must not fail the token exchange.
+    #[sqlx::test(migrations = "../database/migrations")]
+    async fn an_oidc_account_has_no_email(pool: PgPool) {
+        let repo = UserIdentityRepository::new(pool.clone());
+        let pubkey = "a".repeat(64);
+        let created = repo
+            .create_oidc_account(
+                1,
+                &pubkey,
+                b"sealed",
+                "oidc:test",
+                "sub-1",
+                &serde_json::json!({}),
+            )
+            .await
+            .unwrap();
+        assert!(created);
+        let users = UserRepository::new(pool);
+        assert_eq!(users.find_email(&pubkey, 1).await.unwrap(), None);
+        assert!(users.get_email(&pubkey, 1).await.is_err());
+    }
+}
