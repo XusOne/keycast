@@ -1280,7 +1280,7 @@ fn validate_web_request(req: &WebSocialLoginRequest) -> Result<String, SocialLog
 }
 
 /// The session cookie `POST /api/oauth/login` sets, for a signed-in social account.
-async fn session_cookie(
+pub(crate) async fn session_cookie(
     auth_state: &super::routes::AuthState,
     tenant_id: i64,
     pubkey: &str,

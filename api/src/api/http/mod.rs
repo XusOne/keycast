@@ -17,6 +17,7 @@ pub mod nostr_rpc;
 pub mod oauth;
 pub mod oauth_device;
 pub mod og_diviner;
+pub mod oidc_login;
 pub mod openid_configuration;
 pub mod policies;
 pub mod request_panics;

@@ -1056,6 +1056,14 @@ fn validate_oauth_settings() -> Result<(), String> {
     .map_err(|e| e.to_string())
 }
 
+/// Sign-in through an OpenID Connect issuer: refuse a half-configured one at start. Kept
+/// apart from `validate_environment`, which the image acceptance contract compiles on its own.
+fn validate_oidc_settings() -> Result<(), String> {
+    keycast_core::oidc_login::OidcSettings::from_env()
+        .map(|_| ())
+        .map_err(|e| e.to_string())
+}
+
 /// Validate required environment variables at startup
 fn validate_environment() -> Result<(), String> {
     let mut errors = Vec::new();
@@ -1278,6 +1286,10 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         std::process::exit(1);
     }
     if let Err(e) = validate_oauth_settings() {
+        eprintln!("\n❌ Configuration Error:\n{}\n", e);
+        std::process::exit(1);
+    }
+    if let Err(e) = validate_oidc_settings() {
         eprintln!("\n❌ Configuration Error:\n{}\n", e);
         std::process::exit(1);
     }
