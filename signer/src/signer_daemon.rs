@@ -2454,37 +2454,47 @@ impl Nip46Handler {
             content,
         );
 
-        self.ensure_authorization_active()?;
-        self.validate_group_authorization().await?;
+        let attempt: SignerResult<Event> = async {
+            self.ensure_authorization_active()?;
+            self.validate_group_authorization().await?;
 
-        // Check account status, minor DM gate, and policy permissions before signing
-        self.check_user_sign_gates(&unsigned_event).await?;
-        self.validate_permissions_for_sign(&unsigned_event).await?;
-        // Recheck after the awaits: clock-derived expiry can fall due mid-request.
-        self.ensure_authorization_active()?;
-        let group = self.validate_group_authorization().await?;
+            // Check account status, minor DM gate, and policy permissions before signing
+            self.check_user_sign_gates(&unsigned_event).await?;
+            self.validate_permissions_for_sign(&unsigned_event).await?;
+            // Recheck after the awaits: clock-derived expiry can fall due mid-request.
+            self.ensure_authorization_active()?;
+            let group = self.validate_group_authorization().await?;
 
-        // Sign the event with user keys (CPU-bound, use spawn_blocking)
-        let signed_event = {
-            let keys = self.user_keys.clone();
-            let kind = unsigned_event.kind;
-            let content = unsigned_event.content.clone();
-            let tags = tags.clone();
-            tokio::task::spawn_blocking(move || {
-                EventBuilder::new(kind, &content)
-                    .tags(tags)
-                    .custom_created_at(Timestamp::from(created_at))
-                    .sign_with_keys(&keys)
-            })
-            .await
-            .map_err(|e| SignerError::internal(format!("spawn_blocking failed: {}", e)))?
-            .map_err(|e| {
-                tracing::error!("Failed to sign event: {:?}", e);
-                SignerError::from(e)
-            })?
+            // Sign the event with user keys (CPU-bound, use spawn_blocking)
+            let signed_event = {
+                let keys = self.user_keys.clone();
+                let kind = unsigned_event.kind;
+                let content = unsigned_event.content.clone();
+                let tags = tags.clone();
+                tokio::task::spawn_blocking(move || {
+                    EventBuilder::new(kind, &content)
+                        .tags(tags)
+                        .custom_created_at(Timestamp::from(created_at))
+                        .sign_with_keys(&keys)
+                })
+                .await
+                .map_err(|e| SignerError::internal(format!("spawn_blocking failed: {}", e)))?
+                .map_err(|e| {
+                    tracing::error!("Failed to sign event: {:?}", e);
+                    SignerError::from(e)
+                })?
+            };
+
+            self.finish_group_signing(group, &signed_event).await?;
+            Ok(signed_event)
+        }
+        .await;
+        let signed_event = if keycast_core::signature_audit::enabled() {
+            self.record_signature(&unsigned_event, &request["id"], attempt)
+                .await?
+        } else {
+            attempt?
         };
-
-        self.finish_group_signing(group, &signed_event).await?;
         tracing::debug!("Successfully signed event: {}", signed_event.id);
 
         self.spawn_update_activity();
@@ -2496,6 +2506,42 @@ impl Nip46Handler {
             "id": request_id,
             "result": serde_json::to_string(&signed_event)?
         }))
+    }
+
+    /// Record a `sign_event` attempt (signed, or refused by authorization or policy) before
+    /// answering. A signature the audit could not record is not handed out.
+    async fn record_signature(
+        &self,
+        event: &UnsignedEvent,
+        request_id: &serde_json::Value,
+        attempt: SignerResult<Event>,
+    ) -> SignerResult<Event> {
+        use keycast_core::signature_audit::{record, Outcome, SignatureEvent, Signer, Transport};
+        let outcome = match &attempt {
+            Ok(signed) => Outcome::Signed {
+                event_id: signed.id.to_hex(),
+            },
+            Err(SignerError::PermissionDenied(_)) => Outcome::Refused {
+                reason: "permission_denied",
+            },
+            Err(_) => return attempt,
+        };
+        let user_pubkey = self.user_keys.public_key().to_hex();
+        let request_id = request_id.as_str();
+        let signer = Signer {
+            tenant_id: self.tenant_id,
+            user_pubkey: &user_pubkey,
+            authorization_id: i64::from(self.authorization_id),
+            is_oauth: self.is_oauth,
+            transport: Transport::Nip46,
+            request_id,
+        };
+        let row = SignatureEvent::for_event(&signer, event, outcome);
+        if let Err(error) = record(&self.pool, &row).await {
+            tracing::error!(error = %error, "signature audit write failed; withholding the answer");
+            return Err(SignerError::internal("signature audit unavailable"));
+        }
+        attempt
     }
 
     /// Queue activity for the bounded, coalescing relay writer.
