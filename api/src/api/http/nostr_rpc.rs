@@ -91,6 +91,10 @@ impl NostrRpcResponse {
 #[derive(Debug)]
 pub enum RpcError {
     Auth(AuthError),
+    /// The grant was revoked (by its owner, or by the service route that revokes every grant of
+    /// an account). 401 with the words `Authorization revoked`, so a client tells it from an
+    /// expired or bad token, which stays `Auth(InvalidToken)`.
+    AuthorizationRevoked,
     AccountSuspended(String),
     InvalidParams(String),
     UnsupportedMethod(String),
@@ -106,6 +110,10 @@ impl IntoResponse for RpcError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             RpcError::Auth(e) => return e.into_response(),
+            RpcError::AuthorizationRevoked => (
+                StatusCode::UNAUTHORIZED,
+                AUTHORIZATION_REVOKED_MESSAGE.to_string(),
+            ),
             RpcError::AccountSuspended(msg) => (StatusCode::FORBIDDEN, msg),
             RpcError::InvalidParams(msg) => (StatusCode::BAD_REQUEST, msg),
             RpcError::UnsupportedMethod(method) => (
@@ -124,6 +132,18 @@ impl IntoResponse for RpcError {
     }
 }
 
+/// The refusal's words for a revoked grant.
+pub const AUTHORIZATION_REVOKED_MESSAGE: &str = "Authorization revoked";
+
+/// The refusal for a handler whose authorization is no longer valid.
+fn inactive_handler_error(handler: &HttpRpcHandler) -> RpcError {
+    if handler.is_revoked() {
+        RpcError::AuthorizationRevoked
+    } else {
+        RpcError::Auth(AuthError::InvalidToken)
+    }
+}
+
 impl From<AuthError> for RpcError {
     fn from(e: AuthError) -> Self {
         RpcError::Auth(e)
@@ -137,6 +157,9 @@ impl From<HandlerError> for RpcError {
             HandlerError::PermissionDenied => {
                 RpcError::Auth(AuthError::Forbidden("Operation denied by policy".into()))
             }
+            HandlerError::SignDenied(reason) => RpcError::Auth(AuthError::Forbidden(format!(
+                "Operation denied by policy: {reason}"
+            ))),
             HandlerError::InvalidRequest(msg) => RpcError::InvalidParams(msg),
             HandlerError::Signing(msg) => RpcError::SigningFailed(msg),
             HandlerError::Encryption(msg) => RpcError::EncryptionFailed(msg),
@@ -316,7 +339,7 @@ async fn nostr_rpc_inner(
                             reason: "authorization_invalid",
                         })
                     }
-                    Err(HandlerError::PermissionDenied) => {
+                    Err(HandlerError::PermissionDenied | HandlerError::SignDenied(_)) => {
                         Some(signature_audit::Outcome::Refused {
                             reason: "permission_denied",
                         })
@@ -401,7 +424,7 @@ async fn nostr_rpc_inner(
             // decrypt nothing, so fail the batch rather than emitting N error
             // slots (matches the single-method behavior).
             if !handler.is_valid() {
-                return Err(RpcError::Auth(AuthError::InvalidToken));
+                return Err(inactive_handler_error(&handler));
             }
 
             // Server does BOTH gift-wrap decrypt layers internally, so the client
@@ -439,7 +462,7 @@ async fn nostr_rpc_inner(
             // Whole-batch validity gate, matching nip17_unwrap_batch. The
             // handler primitives still recheck validity at each operation.
             if !handler.is_valid() {
-                return Err(RpcError::Auth(AuthError::InvalidToken));
+                return Err(inactive_handler_error(&handler));
             }
 
             // A restricted account may only send a plain reply to moderation.
@@ -568,7 +591,7 @@ fn map_repo_error(context: &str, error: keycast_core::repositories::RepositoryEr
 fn http_rpc_outcome(response: &Result<Json<NostrRpcResponse>, RpcError>) -> &'static str {
     match response {
         Ok(_) => "success",
-        Err(RpcError::Auth(_)) => "auth_error",
+        Err(RpcError::Auth(_)) | Err(RpcError::AuthorizationRevoked) => "auth_error",
         Err(RpcError::InvalidParams(_))
         | Err(RpcError::UnsupportedMethod(_))
         | Err(RpcError::SigningFailed(_))
@@ -636,9 +659,11 @@ async fn record_http_signature(
         Err(HandlerError::AuthorizationInvalid) => signature_audit::Outcome::Refused {
             reason: "authorization_invalid",
         },
-        Err(HandlerError::PermissionDenied) => signature_audit::Outcome::Refused {
-            reason: "permission_denied",
-        },
+        Err(HandlerError::PermissionDenied | HandlerError::SignDenied(_)) => {
+            signature_audit::Outcome::Refused {
+                reason: "permission_denied",
+            }
+        }
         // Malformed requests and internal failures sign nothing and are not policy decisions.
         Err(_) => return result.map_err(RpcError::from),
     };
@@ -665,7 +690,11 @@ async fn observe_handler_operation<T>(
 fn handler_operation_outcome<T>(result: &Result<T, HandlerError>) -> &'static str {
     match result {
         Ok(_) => "success",
-        Err(HandlerError::AuthorizationInvalid | HandlerError::PermissionDenied) => "auth_error",
+        Err(
+            HandlerError::AuthorizationInvalid
+            | HandlerError::PermissionDenied
+            | HandlerError::SignDenied(_),
+        ) => "auth_error",
         Err(
             HandlerError::InvalidRequest(_)
             | HandlerError::Signing(_)
@@ -929,7 +958,7 @@ pub(crate) async fn invalidate_account_status_cache(
 fn http_rpc_outcome_for_status_check(result: &Result<AccountGate, RpcError>) -> &'static str {
     match result {
         Ok(_) => "success",
-        Err(RpcError::Auth(_)) => "auth_error",
+        Err(RpcError::Auth(_)) | Err(RpcError::AuthorizationRevoked) => "auth_error",
         Err(RpcError::AccountSuspended(_)) => "account_restricted",
         Err(RpcError::Unavailable(_)) => "unavailable",
         Err(_) => "error",
@@ -1219,25 +1248,26 @@ fn authorization_is_active(
 }
 
 /// How long a cached OAuth handler uses its loaded revocation and expiry before
-/// [`cached_authorization_still_active`] reads them again. This bounds how long a
+/// [`cached_authorization_refusal`] reads them again. This bounds how long a
 /// revocation made on another instance takes to apply here.
 const AUTHORIZATION_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Recheck a cached OAuth handler's authorization against the database, at most
 /// once per [`AUTHORIZATION_RECHECK_INTERVAL`] per handler.
 ///
-/// Returns false when the authorization is revoked, expired, or no longer exists
-/// in this tenant. Other handlers have no authorization row and always pass.
-async fn cached_authorization_still_active(
+/// Returns the refusal when the authorization is revoked (`AuthorizationRevoked`), expired or
+/// no longer exists in this tenant (`InvalidToken`). Other handlers have no authorization row
+/// and always pass.
+async fn cached_authorization_refusal(
     handler: &HttpRpcHandler,
     pool: &sqlx::PgPool,
     tenant_id: i64,
-) -> Result<bool, RpcError> {
+) -> Result<Option<RpcError>, RpcError> {
     if !handler.is_oauth() || !handler.claim_authorization_recheck(AUTHORIZATION_RECHECK_INTERVAL) {
-        return Ok(true);
+        return Ok(None);
     }
     let Ok(authorization_id) = i32::try_from(handler.authorization_id()) else {
-        return Ok(false);
+        return Ok(Some(RpcError::Auth(AuthError::InvalidToken)));
     };
     let validity = OAuthAuthorizationRepository::new(pool.clone())
         .find_validity_for_tenant(authorization_id, tenant_id)
@@ -1246,8 +1276,11 @@ async fn cached_authorization_still_active(
             handler.mark_authorization_recheck_due();
             map_repo_error("rechecking authorization", e)
         })?;
-    Ok(validity
-        .is_some_and(|(revoked_at, expires_at)| authorization_is_active(revoked_at, expires_at)))
+    Ok(match validity {
+        Some((Some(_), _)) => Some(RpcError::AuthorizationRevoked),
+        Some((None, expires_at)) if authorization_is_active(None, expires_at) => None,
+        _ => Some(RpcError::Auth(AuthError::InvalidToken)),
+    })
 }
 
 /// The earlier of two optional expiries; `None` means no expiry.
@@ -1276,7 +1309,11 @@ async fn build_handler_for_owned_authorization(
     // A revoked or expired authorization cannot sign, so reject it before the
     // policy and key queries and the key decrypt.
     if !owned.is_active() {
-        return Err(RpcError::Auth(AuthError::InvalidToken));
+        return Err(if owned.revoked_at().is_some() {
+            RpcError::AuthorizationRevoked
+        } else {
+            RpcError::Auth(AuthError::InvalidToken)
+        });
     }
 
     let key_manager = auth_state.state.key_manager.as_ref();
@@ -1574,7 +1611,7 @@ async fn get_handler(
                 .http_handler_cache
                 .invalidate(&blake3_key)
                 .await;
-            return Err(RpcError::Auth(AuthError::InvalidToken));
+            return Err(inactive_handler_error(&handler));
         }
 
         // On cache hit, enforce DPoP binding from cached UCAN cnf.jkt.
@@ -1582,13 +1619,13 @@ async fn get_handler(
         enforce_cached_dpop_binding(&handler, headers, &htu).await?;
 
         // The cached revocation state is from load time; reread it periodically.
-        if !cached_authorization_still_active(&handler, pool, tenant_id).await? {
+        if let Some(refusal) = cached_authorization_refusal(&handler, pool, tenant_id).await? {
             auth_state
                 .state
                 .http_handler_cache
                 .invalidate(&blake3_key)
                 .await;
-            return Err(RpcError::Auth(AuthError::InvalidToken));
+            return Err(refusal);
         }
 
         // Cache hit! Skip full UCAN verification
@@ -1683,7 +1720,7 @@ async fn get_handler(
     };
 
     if !handler.is_valid() {
-        return Err(RpcError::Auth(AuthError::InvalidToken));
+        return Err(inactive_handler_error(&handler));
     }
 
     // Insert into cache with BLAKE3(token) as key

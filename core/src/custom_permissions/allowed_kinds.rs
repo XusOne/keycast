@@ -64,6 +64,10 @@ impl CustomPermission for AllowedKinds {
         "allowed_kinds"
     }
 
+    fn sign_denial(&self, event: &UnsignedEvent) -> String {
+        format!("kind {} not allowed", u16::from(event.kind))
+    }
+
     fn can_sign(&self, event: &UnsignedEvent) -> bool {
         match &self.config.allowed_kinds {
             None => true,

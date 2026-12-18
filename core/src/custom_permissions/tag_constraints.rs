@@ -101,30 +101,38 @@ pub fn normalize_value(value: &str) -> String {
 
 impl TagConstraints {
     fn event_allowed(&self, event: &UnsignedEvent) -> bool {
+        self.refusing_rule(event).is_none()
+    }
+
+    /// The first rule for the event's kind that the event breaks, if any.
+    fn refusing_rule(&self, event: &UnsignedEvent) -> Option<&TagRule> {
         let kind: u16 = event.kind.into();
         self.rules
             .iter()
             .filter(|rule| rule.kinds.contains(&kind))
-            .all(|rule| {
-                let values: Vec<String> = event
-                    .tags
-                    .iter()
-                    .filter_map(|tag| {
-                        let parts = tag.as_slice();
-                        (parts.first().map(String::as_str) == Some(rule.tag.as_str()))
-                            .then(|| parts.get(1).map(|v| normalize_value(v)).unwrap_or_default())
-                    })
-                    .collect();
-                if values.is_empty() {
-                    return !rule.required;
-                }
-                values.iter().all(|value| {
-                    rule.allowed
-                        .iter()
-                        .any(|allowed| normalize_value(allowed) == *value)
-                })
-            })
+            .find(|rule| !rule_allows(rule, event))
     }
+}
+
+/// Whether the event's values of the rule's tag are all listed (and present, if required).
+fn rule_allows(rule: &TagRule, event: &UnsignedEvent) -> bool {
+    let values: Vec<String> = event
+        .tags
+        .iter()
+        .filter_map(|tag| {
+            let parts = tag.as_slice();
+            (parts.first().map(String::as_str) == Some(rule.tag.as_str()))
+                .then(|| parts.get(1).map(|v| normalize_value(v)).unwrap_or_default())
+        })
+        .collect();
+    if values.is_empty() {
+        return !rule.required;
+    }
+    values.iter().all(|value| {
+        rule.allowed
+            .iter()
+            .any(|allowed| normalize_value(allowed) == *value)
+    })
 }
 
 #[async_trait]
@@ -146,6 +154,13 @@ impl CustomPermission for TagConstraints {
 
     fn can_sign(&self, event: &UnsignedEvent) -> bool {
         self.event_allowed(event)
+    }
+
+    fn sign_denial(&self, event: &UnsignedEvent) -> String {
+        match self.refusing_rule(event) {
+            Some(rule) => format!("tag {} value not allowed", rule.tag),
+            None => "tag_constraints refused the event".to_string(),
+        }
     }
 
     // A creator-binding payload is not an event and has no tags: nothing to constrain.
@@ -249,6 +264,23 @@ mod tests {
             ],
         );
         assert!(!permission.can_sign(&other));
+    }
+
+    #[test]
+    fn a_refusal_names_the_tag_not_its_value() {
+        let permission = relay_auth_only(&["wss://relay.example.org"]);
+        let other = event(
+            22242,
+            vec![
+                vec!["relay", "wss://other.example.net"],
+                vec!["challenge", "c"],
+            ],
+        );
+        assert!(!permission.can_sign(&other));
+        assert_eq!(
+            permission.sign_denial(&other),
+            "tag relay value not allowed"
+        );
     }
 
     #[test]

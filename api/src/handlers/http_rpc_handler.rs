@@ -24,6 +24,10 @@ pub enum HandlerError {
     AuthorizationInvalid,
     #[error("permission denied")]
     PermissionDenied,
+    /// A policy permission refused to sign an event; the reason names the rule (the permission's
+    /// `sign_denial`), never the event's content.
+    #[error("permission denied: {0}")]
+    SignDenied(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("signing error: {0}")]
@@ -261,6 +265,11 @@ impl HttpRpcHandler {
     /// Returns false if the authorization has been revoked or has expired.
     /// This allows rejecting spam from invalid authorizations without
     /// hitting the database every request.
+    /// Whether the authorization was revoked (as opposed to expired), for the refusal's words.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked_at.is_some()
+    }
+
     pub fn is_valid(&self) -> bool {
         // Check revocation
         if self.revoked_at.is_some() {
@@ -294,13 +303,10 @@ impl HttpRpcHandler {
             return self.empty_permissions_result();
         }
 
-        // All permissions must allow (defense-in-depth)
-        let allowed = self.permissions.iter().all(|p| p.can_sign(event));
-
-        if allowed {
-            Ok(())
-        } else {
-            Err(HandlerError::PermissionDenied)
+        // All permissions must allow (defense-in-depth); the first that refuses says why.
+        match self.permissions.iter().find(|p| !p.can_sign(event)) {
+            None => Ok(()),
+            Some(p) => Err(HandlerError::SignDenied(p.sign_denial(event))),
         }
     }
 
@@ -551,7 +557,9 @@ impl HttpRpcHandler {
                 .await
                 .map_err(|error| match error {
                     HandlerError::AuthorizationInvalid => WrapError::AuthorizationInvalid,
-                    HandlerError::PermissionDenied => WrapError::PermissionDenied,
+                    HandlerError::PermissionDenied | HandlerError::SignDenied(_) => {
+                        WrapError::PermissionDenied
+                    }
                     HandlerError::InvalidRequest(_)
                     | HandlerError::Encryption(_)
                     | HandlerError::Signing(_) => WrapError::EncryptFailed,
@@ -563,7 +571,9 @@ impl HttpRpcHandler {
             .build(self.user_pubkey);
         let signed_seal = self.sign_event(seal).await.map_err(|error| match error {
             HandlerError::AuthorizationInvalid => WrapError::AuthorizationInvalid,
-            HandlerError::PermissionDenied => WrapError::PermissionDenied,
+            HandlerError::PermissionDenied | HandlerError::SignDenied(_) => {
+                WrapError::PermissionDenied
+            }
             HandlerError::InvalidRequest(_)
             | HandlerError::Signing(_)
             | HandlerError::Encryption(_) => WrapError::SignFailed,
@@ -1015,6 +1025,17 @@ mod tests {
         let handler = create_test_handler(None, None);
         let unsigned = nostr_sdk::EventBuilder::text_note("test").build(handler.public_key());
         assert!(handler.validate_sign_permission(&unsigned).is_ok());
+    }
+
+    #[test]
+    fn test_validate_sign_permission_names_the_refusing_rule() {
+        let handler =
+            create_test_handler_with_permissions(None, None, vec![allowed_kinds_permission(&[0])]);
+        let unsigned = nostr_sdk::EventBuilder::text_note("test").build(handler.public_key());
+        match handler.validate_sign_permission(&unsigned) {
+            Err(HandlerError::SignDenied(reason)) => assert_eq!(reason, "kind 1 not allowed"),
+            other => panic!("expected SignDenied, got {other:?}"),
+        }
     }
 
     #[tokio::test]
