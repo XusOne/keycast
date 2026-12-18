@@ -16,6 +16,7 @@ pub mod moderation_dm;
 pub mod nip04;
 pub mod nip44;
 pub mod nip59;
+pub mod oauth_client_policy;
 pub mod oauth_default_scope;
 pub mod oauth_scopes;
 pub mod oidc_login;

@@ -1782,6 +1782,11 @@ pub async fn create_bunker(
     let connection_secret = secret_pair.secret;
     let secret_hash = secret_pair.hash;
 
+    // A bunker names no registered client: follow the server's client and policy limits.
+    keycast_core::oauth_client_policy::ClientPolicyLimits::from_env()
+        .clientless_grant_allowed(req.policy_slug.as_deref())
+        .map_err(|message| AuthError::BadRequest(message.to_string()))?;
+
     // Look up policy_id from slug if provided
     let policy_repo = PolicyRepository::new(pool.clone());
     let policy_id: Option<i32> = if let Some(ref slug) = req.policy_slug {

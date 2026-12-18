@@ -289,6 +289,13 @@ Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` send
 |----------|---------|-------------|
 | `REQUIRE_AUTHORIZATION_POLICY` | *(off)* | `on`: a grant with no policy, or with a policy that has no permissions, allows nothing: signing, creator-binding signing, encryption and decryption are refused on HTTP RPC (`/api/nostr`), NIP-46 and `POST /api/user/sign`. Such grants are no longer created: `POST /api/user/bunker/create` without a `policy_slug` naming an existing policy is refused (400), and `POST /api/oauth/connect` (nostr-login, whose grants carry no policy) is refused. The preloaded-account direct-access handler on `/api/nostr` has no permissions, so it refuses everything too. Grants made before the switch keep their policy, or allow nothing if they have none. Off keeps the historical default: no policy allows all |
 
+### OAuth clients and policies
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OAUTH_REGISTERED_CLIENTS_ONLY` | *(off)* | `on`: grants go only to client ids registered for the tenant (`registered_clients`), with a redirect URI they list: checked on `/api/oauth/authorize` (GET and the approval POST) and at code exchange (`/api/oauth/token`, which redeems the codes of the authorize, headless and social flows). Routes that create a grant without a registered client are refused: `POST /api/user/bunker/create` and `POST /api/oauth/connect` (nostr-login). Off: any client id may ask, as before |
+| `OAUTH_ALLOWED_POLICIES` | *(all)* | Comma-separated policy slugs a grant may name. Another policy, or none, is refused before consent, on the approval POST, at code exchange, on `POST /api/user/bunker/create` (its `policy_slug`) and on `POST /api/oauth/connect` (which names none). Grants made before the list was set keep their policy, including through refresh-token rotation, until revoked. Unset: every policy |
+
 ### Multi-tenancy
 
 | Variable | Default | Description |
