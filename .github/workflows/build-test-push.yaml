@@ -138,7 +138,8 @@ jobs:
     name: Build & Push
     needs: [test, web-test]
     runs-on: ubuntu-24.04
-    if: github.event_name != 'pull_request'
+    # Upstream's registries and deploy: only in the upstream repository, never in a fork.
+    if: github.event_name != 'pull_request' && github.repository == 'divinevideo/keycast'
     permissions:
       id-token: write
       contents: read
@@ -244,7 +245,8 @@ jobs:
     name: Trigger Deploy
     needs: docker
     runs-on: ubuntu-24.04
-    if: github.event_name != 'pull_request'
+    # Upstream's registries and deploy: only in the upstream repository, never in a fork.
+    if: github.event_name != 'pull_request' && github.repository == 'divinevideo/keycast'
     environment: staging
 
     steps:

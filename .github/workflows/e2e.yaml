@@ -16,6 +16,8 @@ env:
 
 jobs:
   e2e:
+    # Nightly only in the upstream repository; a fork runs it by hand.
+    if: github.event_name != 'schedule' || github.repository == 'divinevideo/keycast'
     runs-on: ubuntu-24.04
     timeout-minutes: 45
 
