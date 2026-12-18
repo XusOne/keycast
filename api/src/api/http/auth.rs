@@ -1789,6 +1789,13 @@ pub async fn create_bunker(
     } else {
         None
     };
+    // A deployment that requires a policy on every grant refuses a bunker without one,
+    // including one whose slug names no policy.
+    if policy_id.is_none() && keycast_core::env_config::authorization_policy_required() {
+        return Err(AuthError::BadRequest(
+            "policy_slug naming an existing policy is required".to_string(),
+        ));
+    }
 
     // Derive bunker key using HKDF with secret_hash as entropy (privacy: bunker_pubkey ≠ user_pubkey)
     // The bunker key is derived at runtime - not stored in DB - avoiding extra KMS roundtrips
@@ -4157,6 +4164,22 @@ pub async fn get_authorization_for_token(
 
 /// Validate that the user has permission to sign this event
 /// Returns () if successful, or an error if unauthorized
+/// The answer for a grant with no policy, or a policy with no permissions: allowed, unless
+/// `REQUIRE_AUTHORIZATION_POLICY=on`, when such a grant allows nothing.
+fn empty_permissions_answer() -> Result<(), AuthError> {
+    empty_permissions_answer_when(keycast_core::env_config::empty_permissions_allow_all())
+}
+
+fn empty_permissions_answer_when(allow_all: bool) -> Result<(), AuthError> {
+    if allow_all {
+        Ok(())
+    } else {
+        Err(AuthError::Forbidden(
+            "this authorization has no policy, and the server requires one".to_string(),
+        ))
+    }
+}
+
 pub async fn validate_signing_permissions(
     pool: &PgPool,
     tenant_id: i64,
@@ -4186,7 +4209,7 @@ pub async fn validate_signing_permissions(
                 event.kind.as_u16(),
                 tenant_id
             );
-            return Ok(());
+            return empty_permissions_answer();
         }
     };
 
@@ -4214,7 +4237,7 @@ pub async fn validate_signing_permissions(
             event_kind,
             tenant_id
         );
-        return Ok(());
+        return empty_permissions_answer();
     }
 
     // Check that ALL permissions allow this event (defense-in-depth)
@@ -4267,7 +4290,7 @@ pub async fn validate_encrypt_permissions(
                 &recipient_pubkey.to_hex()[..8],
                 tenant_id
             );
-            return Ok(());
+            return empty_permissions_answer();
         }
     };
 
@@ -4291,7 +4314,7 @@ pub async fn validate_encrypt_permissions(
             &recipient_pubkey.to_hex()[..8],
             tenant_id
         );
-        return Ok(());
+        return empty_permissions_answer();
     }
 
     // Check that ALL permissions allow this encryption (defense-in-depth)
@@ -4348,7 +4371,7 @@ pub async fn validate_decrypt_permissions(
                 &sender_pubkey.to_hex()[..8],
                 tenant_id
             );
-            return Ok(());
+            return empty_permissions_answer();
         }
     };
 
@@ -4372,7 +4395,7 @@ pub async fn validate_decrypt_permissions(
             &sender_pubkey.to_hex()[..8],
             tenant_id
         );
-        return Ok(());
+        return empty_permissions_answer();
     }
 
     // Check that ALL permissions allow this decryption (defense-in-depth)
@@ -6118,6 +6141,20 @@ pub async fn delete_account(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn user_sign_and_crypto_validators_refuse_policy_less_grants_while_a_policy_is_required() {
+        use super::{empty_permissions_answer_when, AuthError};
+        assert!(empty_permissions_answer_when(true).is_ok());
+        assert!(matches!(
+            empty_permissions_answer_when(false),
+            Err(AuthError::Forbidden(_))
+        ));
+        assert!(empty_permissions_answer_when(
+            keycast_core::env_config::empty_permissions_allow_all_when(true)
+        )
+        .is_err());
+    }
+
     use super::generate_server_signed_ucan;
     use super::validate_origin;
     use super::verify_html_page;
