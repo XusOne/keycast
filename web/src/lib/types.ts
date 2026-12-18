@@ -86,11 +86,14 @@ export const AVAILABLE_PERMISSIONS = [
     "challenge_actions",
     "content_filter",
     "encrypt_to_self",
+    "tag_constraints",
 ];
 
 // Keep enforcement types registered while management creation is held for rollout.
+// tag_constraints has no editor in the team policy form yet: held back from creation there,
+// enforced wherever a policy names it.
 export const TEAM_POLICY_PERMISSIONS = AVAILABLE_PERMISSIONS.filter(
-    (identifier) => identifier !== "challenge_actions",
+    (identifier) => identifier !== "challenge_actions" && identifier !== "tag_constraints",
 );
 
 export type JsonValue =
@@ -105,6 +108,15 @@ export type AllowedKindsConfig = {
     sign: number[] | null;
     encrypt: number[] | null;
     decrypt: number[] | null;
+};
+
+export type TagConstraintsConfig = {
+    rules: {
+        kinds: number[];
+        tag: string;
+        allowed: string[];
+        required?: boolean;
+    }[];
 };
 
 export type ContentFilterConfig = {
