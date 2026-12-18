@@ -235,7 +235,7 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 | `SERVER_NSEC` | Server's Nostr secret key, used to sign UCAN session tokens (hex or `nsec`) |
 | `ALLOWED_ORIGINS` | Comma-separated CORS origins (wildcard subdomains supported) |
 | `BUNKER_RELAYS` | Comma-separated NIP-46 relay URLs the signer connects to (no default) |
-| `MASTER_KEY_PATH` | Path to the master key file — required when `KMS_PROVIDER=file` |
+| `MASTER_KEY_PATH` | Path to the master key file (base64 of 32 bytes), read at start — required when `KMS_PROVIDER=file` |
 
 ### Encryption / KMS
 
@@ -248,9 +248,53 @@ Configuration is read from the environment (a `.env` file works locally). The bi
 | `AWS_REGION` | `us-east-1` | AWS KMS region when `KMS_PROVIDER=aws` |
 | `USE_GCP_KMS` | *(legacy)* | Backward compatibility only; if `KMS_PROVIDER` is also set, `KMS_PROVIDER` wins |
 | `KMS_CONCURRENCY` | `16` | Process-wide concurrent key-manager operations across the API and signer |
+| `SIGNING_KEY_CACHE_TTL_SECS` | *(none)* | When set (seconds), the longest a signer holding a decrypted key stays cached, for NIP-46 handlers and HTTP signing handlers, however busy; after it the key is loaded and decrypted again (one key-manager call per active signer per period). Unset: no bound, as before (NIP-46 handlers stay until evicted by capacity, HTTP handlers until an hour idle) |
 | `CPU_WORK_CONCURRENCY` | detected CPU count | Shared process CPU limit for bcrypt and other blocking crypto |
 
 Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --bin keycast --features aws`. The key needs `kms:Encrypt`, `kms:Decrypt`, and `kms:DescribeKey`.
+
+### OAuth
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OAUTH_DEFAULT_SCOPE` | `policy:full` | The policy an authorization request gets when it names no `scope`: `policy:<slug>`, or `none` to refuse such requests (`invalid_request`) so every app must name a policy. A malformed value stops the server at start |
+
+### Signature audit
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SIGNATURE_AUDIT` | *(off)* | `on` appends a row to `signature_events` for every signature made with a person's key over HTTP RPC and NIP-46, before the answer: `sign_event` (signed, or refused by authorization, policy or the minor DM gate), `sign_canonical` (creator-binding payloads, no kind or id) and `nip17_wrap_batch` (one row per gift wrap, kind 13, the gift wrap's id). Columns: tenant, user pubkey, authorization, transport, method, kind, event id, the relay of a relay AUTH event, the `h` group, outcome and reason, request id. Never content, other tags or keys. If the row cannot be written, the answer is withheld. Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, except in a transaction that sets `keycast.signature_events_retention = 'on'`. Not covered: the older `POST /api/user/sign` route; a deployment that needs every signature audited does not expose it |
+
+### Sign-in through an OpenID Connect issuer
+
+Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` sends the person to the issuer (code flow, PKCE S256, `state`, `nonce`), and `GET /api/oidc/callback` redeems the code, verifies the RS256 ID token against the issuer's JWKS (issuer, audience, expiry, issue time, nonce), maps the subject to an account and sets the session cookie. A first sign-in creates an account with a fresh key and no email; identities are stored as provider `oidc:<OIDC_PROVIDER_ID>`, so they never merge with other accounts by email. A half-configured issuer stops the server at start.
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OIDC_ISSUER` | *(off)* | Issuer URL (https; http only for exactly `localhost` or `127.0.0.1`); discovery is read from `<issuer>/.well-known/openid-configuration`, must name the same issuer, and its endpoints must be https by the same rule. With several audiences in an ID token, `azp` must be this client |
+| `OIDC_CLIENT_ID` / `OIDC_CLIENT_SECRET` | — | This server's confidential client at the issuer (`client_secret_basic`) |
+| `OIDC_REDIRECT_URI` | — | This server's `https://<host>/api/oidc/callback`, as registered at the issuer |
+| `OIDC_PROVIDER_ID` | `oidc` | Short name (a-z, 0-9, `_`, `-`; up to 32) |
+| `OIDC_SCOPES` | `openid` | Space-separated; `openid` is always included |
+| `OIDC_SUBJECT_CLAIM` | `sub` | The string claim that identifies the person |
+| `OIDC_REQUIRED_CLAIMS` | *(none)* | Comma-separated claims that must be present and non-empty, else the sign-in is refused |
+| `OIDC_RECORDED_CLAIMS` | *(none)* | Comma-separated claims kept on the identity (`user_identities.claims`) at each sign-in |
+| `OIDC_ORG_CLAIM` | *(none)* | A claim naming the person's organization; when set, the sign-in is refused unless its value is in `OIDC_ALLOWED_ORGS` |
+| `OIDC_ALLOWED_ORGS` | *(none)* | Comma-separated organizations accepted; required when `OIDC_ORG_CLAIM` is set |
+| `OIDC_DISPLAY_NAME` | `Single sign-on` | Name for the sign-in button |
+
+### Grant policies
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `REQUIRE_AUTHORIZATION_POLICY` | *(off)* | `on`: a grant with no policy, or with a policy that has no permissions, allows nothing: signing, creator-binding signing, encryption and decryption are refused on HTTP RPC (`/api/nostr`), NIP-46 and `POST /api/user/sign`. Such grants are no longer created: `POST /api/user/bunker/create` without a `policy_slug` naming an existing policy is refused (400), and `POST /api/oauth/connect` (nostr-login, whose grants carry no policy) is refused. The preloaded-account direct-access handler on `/api/nostr` has no permissions, so it refuses everything too. Grants made before the switch keep their policy, or allow nothing if they have none. Off keeps the historical default: no policy allows all |
+
+### OAuth clients and policies
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `OAUTH_REGISTERED_CLIENTS_ONLY` | *(off)* | `on`: grants go only to client ids registered for the tenant (`registered_clients`), with a redirect URI they list: checked on `/api/oauth/authorize` (GET and the approval POST) and at code exchange (`/api/oauth/token`, which redeems the codes of the authorize, headless and social flows). Routes that create a grant without a registered client are refused: `POST /api/user/bunker/create` and `POST /api/oauth/connect` (nostr-login). Off: any client id may ask, as before |
+| `OAUTH_ALLOWED_POLICIES` | *(all)* | Comma-separated policy slugs a grant may name. Another policy, or none, is refused before consent, on the approval POST, at code exchange, on `POST /api/user/bunker/create` (its `policy_slug`) and on `POST /api/oauth/connect` (which names none). Grants made before the list was set keep their policy, including through refresh-token rotation, until revoked. Unset: every policy |
 
 ### Multi-tenancy
 

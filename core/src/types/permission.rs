@@ -1,7 +1,7 @@
 use crate::custom_permissions::{
     allowed_kinds::AllowedKinds, challenge_actions::ChallengeActions,
     content_filter::ContentFilter, decrypt_only::DecryptOnly, encrypt_to_self::EncryptToSelf,
-    full_access::FullAccess,
+    full_access::FullAccess, tag_constraints::TagConstraints,
 };
 use crate::traits::CustomPermission;
 use chrono::DateTime;
@@ -61,6 +61,7 @@ impl Permission {
             "decrypt_only" => DecryptOnly::from_permission(self),
             "encrypt_to_self" => EncryptToSelf::from_permission(self),
             "full_access" => FullAccess::from_permission(self),
+            "tag_constraints" => TagConstraints::from_permission(self),
             _ => Err(PermissionError::UnknownPermission(self.identifier.clone())),
         }
     }

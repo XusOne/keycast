@@ -99,6 +99,28 @@ impl RegisteredClientRepository {
         }
     }
 
+    /// Validate a client and its redirect URI when only registered clients may ask for a
+    /// grant: an unregistered client id is refused, and a registered one must match.
+    pub async fn validate_registered_client(
+        &self,
+        client_id: &str,
+        redirect_uri: &str,
+        tenant_id: i64,
+    ) -> Result<(), RepositoryError> {
+        if self
+            .get_allowed_redirect_uris(client_id, tenant_id)
+            .await?
+            .is_none()
+        {
+            return Err(RepositoryError::NotFound(format!(
+                "client '{}' is not registered",
+                client_id
+            )));
+        }
+        self.validate_redirect_uri(client_id, redirect_uri, tenant_id)
+            .await
+    }
+
     // ---- Admin CRUD ----------------------------------------------------------
 
     /// List all registered clients for a tenant, ordered by client_id.

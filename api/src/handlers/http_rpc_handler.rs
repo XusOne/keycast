@@ -24,6 +24,10 @@ pub enum HandlerError {
     AuthorizationInvalid,
     #[error("permission denied")]
     PermissionDenied,
+    /// A policy permission refused to sign an event; the reason names the rule (the permission's
+    /// `sign_denial`), never the event's content.
+    #[error("permission denied: {0}")]
+    SignDenied(String),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("signing error: {0}")]
@@ -261,6 +265,11 @@ impl HttpRpcHandler {
     /// Returns false if the authorization has been revoked or has expired.
     /// This allows rejecting spam from invalid authorizations without
     /// hitting the database every request.
+    /// Whether the authorization was revoked (as opposed to expired), for the refusal's words.
+    pub fn is_revoked(&self) -> bool {
+        self.revoked_at.is_some()
+    }
+
     pub fn is_valid(&self) -> bool {
         // Check revocation
         if self.revoked_at.is_some() {
@@ -277,23 +286,27 @@ impl HttpRpcHandler {
         true
     }
 
+    /// The answer for an authorization with no permissions: allowed, unless
+    /// `REQUIRE_AUTHORIZATION_POLICY=on`, when a grant without a policy allows nothing.
+    fn empty_permissions_result(&self) -> Result<(), HandlerError> {
+        empty_permissions_result_when(keycast_core::env_config::empty_permissions_allow_all())
+    }
+
     /// Validate signing permission against cached policy rules (no DB hit)
     ///
     /// Returns Ok(()) if signing is allowed, Err if denied.
     /// Uses AND logic: ALL permissions must allow for the operation to proceed.
     pub fn validate_sign_permission(&self, event: &UnsignedEvent) -> Result<(), HandlerError> {
-        // Empty permissions = full access (permissive default)
+        // Empty permissions = full access (permissive default), unless the deployment
+        // requires a policy on every grant.
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
-        // All permissions must allow (defense-in-depth)
-        let allowed = self.permissions.iter().all(|p| p.can_sign(event));
-
-        if allowed {
-            Ok(())
-        } else {
-            Err(HandlerError::PermissionDenied)
+        // All permissions must allow (defense-in-depth); the first that refuses says why.
+        match self.permissions.iter().find(|p| !p.can_sign(event)) {
+            None => Ok(()),
+            Some(p) => Err(HandlerError::SignDenied(p.sign_denial(event))),
         }
     }
 
@@ -307,7 +320,7 @@ impl HttpRpcHandler {
         payload: &[u8],
     ) -> Result<(), HandlerError> {
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
         let allowed = self
@@ -329,7 +342,7 @@ impl HttpRpcHandler {
         recipient: &PublicKey,
     ) -> Result<(), HandlerError> {
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
         let allowed = self
@@ -351,7 +364,7 @@ impl HttpRpcHandler {
         sender: &PublicKey,
     ) -> Result<(), HandlerError> {
         if self.permissions.is_empty() {
-            return Ok(());
+            return self.empty_permissions_result();
         }
 
         let allowed = self
@@ -544,7 +557,9 @@ impl HttpRpcHandler {
                 .await
                 .map_err(|error| match error {
                     HandlerError::AuthorizationInvalid => WrapError::AuthorizationInvalid,
-                    HandlerError::PermissionDenied => WrapError::PermissionDenied,
+                    HandlerError::PermissionDenied | HandlerError::SignDenied(_) => {
+                        WrapError::PermissionDenied
+                    }
                     HandlerError::InvalidRequest(_)
                     | HandlerError::Encryption(_)
                     | HandlerError::Signing(_) => WrapError::EncryptFailed,
@@ -556,7 +571,9 @@ impl HttpRpcHandler {
             .build(self.user_pubkey);
         let signed_seal = self.sign_event(seal).await.map_err(|error| match error {
             HandlerError::AuthorizationInvalid => WrapError::AuthorizationInvalid,
-            HandlerError::PermissionDenied => WrapError::PermissionDenied,
+            HandlerError::PermissionDenied | HandlerError::SignDenied(_) => {
+                WrapError::PermissionDenied
+            }
             HandlerError::InvalidRequest(_)
             | HandlerError::Signing(_)
             | HandlerError::Encryption(_) => WrapError::SignFailed,
@@ -728,6 +745,14 @@ impl HttpRpcHandler {
     }
 }
 
+fn empty_permissions_result_when(allow_all: bool) -> Result<(), HandlerError> {
+    if allow_all {
+        Ok(())
+    } else {
+        Err(HandlerError::PermissionDenied)
+    }
+}
+
 /// Cache type for HTTP RPC handlers
 /// Uses the same CacheKey as SigningSession for bunker_pubkey lookups
 pub type HttpHandlerCache = Cache<CacheKey, Arc<HttpRpcHandler>>;
@@ -746,10 +771,22 @@ pub fn new_http_handler_cache() -> HttpHandlerCache {
 
     tracing::info!("HTTP handler cache capacity: {}", cache_size);
 
-    Cache::builder()
-        .max_capacity(cache_size)
-        .time_to_idle(std::time::Duration::from_secs(3600)) // 1 hour idle timeout
-        .build()
+    build_http_handler_cache(
+        cache_size,
+        keycast_core::env_config::signing_key_cache_ttl(),
+    )
+}
+
+/// A handler holds the user's decrypted key: dropped after an hour idle, and, when
+/// `SIGNING_KEY_CACHE_TTL_SECS` is set, after `ttl` however busy.
+fn build_http_handler_cache(capacity: u64, ttl: Option<std::time::Duration>) -> HttpHandlerCache {
+    let builder = Cache::builder()
+        .max_capacity(capacity)
+        .time_to_idle(std::time::Duration::from_secs(3600)); // 1 hour idle timeout
+    match ttl {
+        Some(ttl) => builder.time_to_live(ttl).build(),
+        None => builder.build(),
+    }
 }
 
 /// Insert handler into cache under both keys for dual-path lookups
@@ -765,6 +802,46 @@ pub async fn insert_handler_dual_key(cache: &HttpHandlerCache, handler: Arc<Http
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_handlers_have_a_bounded_lifetime_as_well_as_an_idle_timeout() {
+        let unbounded = build_http_handler_cache(10, None);
+        assert_eq!(unbounded.policy().time_to_live(), None);
+        assert_eq!(
+            unbounded.policy().time_to_idle(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+        let cache = build_http_handler_cache(10, Some(std::time::Duration::from_secs(900)));
+        assert_eq!(
+            cache.policy().time_to_live(),
+            Some(std::time::Duration::from_secs(900))
+        );
+        assert_eq!(
+            cache.policy().time_to_idle(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+        assert_eq!(
+            new_http_handler_cache().policy().time_to_live(),
+            keycast_core::env_config::signing_key_cache_ttl()
+        );
+    }
+
+    #[test]
+    fn a_grant_without_permissions_allows_all_only_while_no_policy_is_required() {
+        assert!(empty_permissions_result_when(true).is_ok());
+        assert!(matches!(
+            empty_permissions_result_when(false),
+            Err(HandlerError::PermissionDenied)
+        ));
+        assert!(empty_permissions_result_when(
+            keycast_core::env_config::empty_permissions_allow_all_when(false)
+        )
+        .is_ok());
+        assert!(empty_permissions_result_when(
+            keycast_core::env_config::empty_permissions_allow_all_when(true)
+        )
+        .is_err());
+    }
 
     #[tokio::test]
     async fn nip04_decrypt_rejects_content_with_a_malformed_iv() {
@@ -948,6 +1025,17 @@ mod tests {
         let handler = create_test_handler(None, None);
         let unsigned = nostr_sdk::EventBuilder::text_note("test").build(handler.public_key());
         assert!(handler.validate_sign_permission(&unsigned).is_ok());
+    }
+
+    #[test]
+    fn test_validate_sign_permission_names_the_refusing_rule() {
+        let handler =
+            create_test_handler_with_permissions(None, None, vec![allowed_kinds_permission(&[0])]);
+        let unsigned = nostr_sdk::EventBuilder::text_note("test").build(handler.public_key());
+        match handler.validate_sign_permission(&unsigned) {
+            Err(HandlerError::SignDenied(reason)) => assert_eq!(reason, "kind 1 not allowed"),
+            other => panic!("expected SignDenied, got {other:?}"),
+        }
     }
 
     #[tokio::test]

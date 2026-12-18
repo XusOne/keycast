@@ -1650,9 +1650,11 @@ async fn test_inactive_authorization_rejected_before_key_load() {
         )
         .await
         .expect_err("an inactive authorization must be rejected");
-        match err {
-            RpcError::Auth(AuthError::InvalidToken) => {}
-            other => panic!("{label}: expected InvalidToken, got: {:?}", other),
+        // A revoked grant says so; an expired one is an invalid token.
+        match (label, err) {
+            ("revoked", RpcError::AuthorizationRevoked) => {}
+            ("expired", RpcError::Auth(AuthError::InvalidToken)) => {}
+            (label, other) => panic!("{label}: unexpected refusal: {:?}", other),
         }
     }
 }
@@ -1728,8 +1730,8 @@ async fn test_warm_cache_oauth_handler_rejected_after_revocation() {
         .await
         .expect_err("cached request after revocation must be rejected");
     match err {
-        RpcError::Auth(AuthError::InvalidToken) => {}
-        other => panic!("expected InvalidToken, got: {:?}", other),
+        RpcError::AuthorizationRevoked => {}
+        other => panic!("expected AuthorizationRevoked, got: {:?}", other),
     }
 
     assert!(
@@ -3497,7 +3499,7 @@ async fn test_revoked_authorization_denied_nip17_wrap_batch() {
     .await
     .expect_err("revoked authorization cannot wrap a batch");
 
-    assert!(matches!(err, RpcError::Auth(AuthError::InvalidToken)));
+    assert!(matches!(err, RpcError::AuthorizationRevoked));
 }
 
 /// A bunker token is served only when its authorization belongs to the token
@@ -3982,8 +3984,8 @@ async fn challenge_policy_http_signs_templates_and_denies_unrelated_operations()
         )
         .await;
         assert!(
-            matches!(result, Err(RpcError::Auth(AuthError::Forbidden(ref message))) if message=="Operation denied by policy"),
-            "kind {kind} must fail at the permission gate"
+            matches!(result, Err(RpcError::Auth(AuthError::Forbidden(ref message))) if message.starts_with("Operation denied by policy: ")),
+            "kind {kind} must fail at the permission gate, naming the refusing rule"
         );
     }
     let result = invoke_nostr_rpc(

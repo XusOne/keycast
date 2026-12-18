@@ -984,7 +984,7 @@ class WorkflowContracts(unittest.TestCase):
             self.assertEqual([s.get('working-directory') for s in steps if 'run' in s], [None, 'e2e', 'e2e'])
             self.assertFalse(any('if' in s or 'env' in s for s in steps))
             return
-        self.assertEqual(job['if'], "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'")
+        self.assertEqual(job['if'], "github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.repository == 'divinevideo/keycast'")
         by_id = {s['id']: s for s in steps if 'id' in s}
         for ident in ('identity', 'source', 'release', 'client', 'spec', 'accept', 'cleanup', 'evidence'):
             self.assertIn(ident, by_id)

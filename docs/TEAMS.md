@@ -39,6 +39,7 @@ Policies restrict what team members can do with shared keys:
 | `allowed_kinds` | Restrict which event kinds can be signed (e.g., only kind 1 notes) |
 | `content_filter` | Filter events by content regex patterns |
 | `encrypt_to_self` | Restrict encryption/decryption to user's own pubkey |
+| `tag_constraints` | On events of given kinds, allow only listed values of a tag. E.g. `{"rules":[{"kinds":[22242],"tag":"relay","allowed":["wss://relay.example.org"]}]}` signs relay AUTH only for that relay. A missing tag is refused unless the rule sets `"required": false`; relay URLs compare with scheme and host lowercased and trailing slashes removed |
 
 Policies are composable—assign multiple policies to an authorization for fine-grained control.
 

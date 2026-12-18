@@ -109,7 +109,7 @@ pub struct HeadlessSocialLoginRequest {
     pub authorization_code: Option<String>,
     pub client_id: String,
     pub redirect_uri: String,
-    /// OAuth scope, `policy:full` when absent.
+    /// OAuth scope; when absent, the deployment's `OAUTH_DEFAULT_SCOPE` (`policy:full` unless set).
     #[serde(default)]
     pub scope: Option<String>,
     /// PKCE challenge. Required, unlike password login: this endpoint is new.
@@ -465,7 +465,18 @@ pub async fn headless_social_login(
 
     let provider = audit.provider(&req.provider, &req.client_id).await?;
 
-    let scope = req.scope.as_deref().unwrap_or("policy:full").to_string();
+    let scope = match keycast_core::oauth_default_scope::requested_scope(req.scope.as_deref()) {
+        Ok(scope) => scope,
+        Err(error) => {
+            return Err(audit
+                .fail(
+                    "invalid_request",
+                    None,
+                    SocialLoginHttpError::InvalidRequest(error.to_string()),
+                )
+                .await)
+        }
+    };
     match validate_request(pool, &req, &scope).await {
         Ok(origin) => audit.redirect_origin = Some(origin),
         Err(error) => {
@@ -1269,7 +1280,7 @@ fn validate_web_request(req: &WebSocialLoginRequest) -> Result<String, SocialLog
 }
 
 /// The session cookie `POST /api/oauth/login` sets, for a signed-in social account.
-async fn session_cookie(
+pub(crate) async fn session_cookie(
     auth_state: &super::routes::AuthState,
     tenant_id: i64,
     pubkey: &str,

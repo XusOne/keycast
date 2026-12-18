@@ -624,12 +624,46 @@ fn challenge_log_prefix(challenge: &str) -> String {
     challenge.chars().take(16).collect()
 }
 
+/// Refuse a policy the deployment does not offer (`OAUTH_ALLOWED_POLICIES`).
+fn ensure_policy_allowed(policy_slug: &str) -> Result<(), OAuthError> {
+    if keycast_core::oauth_client_policy::ClientPolicyLimits::from_env().policy_allowed(policy_slug)
+    {
+        Ok(())
+    } else {
+        Err(OAuthError::InvalidRequest(format!(
+            "Policy '{}' is not offered by this server",
+            policy_slug
+        )))
+    }
+}
+
+/// Refuse a client id that is not registered, or a redirect it does not list, when
+/// `OAUTH_REGISTERED_CLIENTS_ONLY=on`.
+async fn ensure_registered_client(
+    pool: &sqlx::PgPool,
+    client_id: &str,
+    redirect_uri: &str,
+    tenant_id: i64,
+) -> Result<(), OAuthError> {
+    if !keycast_core::oauth_client_policy::ClientPolicyLimits::from_env().registered_clients_only {
+        return Ok(());
+    }
+    keycast_core::repositories::RegisteredClientRepository::new(pool.clone())
+        .validate_registered_client(client_id, redirect_uri, tenant_id)
+        .await
+        .map_err(|e| match e {
+            RepositoryError::NotFound(message) => OAuthError::InvalidRequest(message),
+            other => OAuthError::Database(other.to_string()),
+        })
+}
+
 /// Resolve policy ID from scope parameter.
 /// Parses "policy:slug" format and validates against app's default policy.
 /// Resolve policy ID from scope string (e.g., "policy:social" -> policy.id)
 async fn resolve_policy_from_scope(pool: &sqlx::PgPool, scope: &str) -> Result<i32, OAuthError> {
     // Parse scope for policy slug
     let policy_slug = parse_policy_scope(scope)?;
+    ensure_policy_allowed(&policy_slug)?;
 
     // Look up the requested policy (policies are now global)
     let policy_repo = PolicyRepository::new(pool.clone());
@@ -729,6 +763,9 @@ pub async fn authorize_get(
 
     let tenant_id = tenant.0.id;
     let pool = &auth_state.state.db;
+
+    // With OAUTH_REGISTERED_CLIENTS_ONLY=on, only registered clients may ask.
+    ensure_registered_client(pool, &params.client_id, &params.redirect_uri, tenant_id).await?;
 
     // Validate redirect_uri against registered client patterns (only if client is registered).
     // Open OAuth: unregistered client_ids are permitted; registration only narrows redirect URIs.
@@ -960,8 +997,19 @@ pub async fn authorize_get(
     }
 
     // Load policy info from scope for display
-    // Default to "policy:full" if no scope provided (permissive for dev, can tighten later)
-    let scope_str = params.scope.as_deref().unwrap_or("policy:full");
+    // A request without a scope gets the deployment's default (OAUTH_DEFAULT_SCOPE), or is
+    // refused when the deployment has none.
+    let scope_owned = keycast_core::oauth_default_scope::requested_scope(params.scope.as_deref())
+        .map_err(|error| OAuthError::InvalidRequest(error.to_string()))?;
+    let scope_str = scope_owned.as_str();
+    // With OAUTH_ALLOWED_POLICIES set, never show consent for another policy (and no
+    // fallback to `social` for a malformed scope).
+    if keycast_core::oauth_client_policy::ClientPolicyLimits::from_env()
+        .allowed_policies
+        .is_some()
+    {
+        ensure_policy_allowed(&parse_policy_scope(scope_str)?)?;
+    }
     let policy_info_json = {
         // Parse policy slug from scope
         let policy_slug = match parse_policy_scope(scope_str) {
@@ -2550,6 +2598,16 @@ pub async fn authorize_post(
     }
     .ok_or(OAuthError::Unauthorized)?;
 
+    // The approval names its client, redirect and policy itself: check them as the GET did.
+    ensure_registered_client(
+        &auth_state.state.db,
+        &req.client_id,
+        &req.redirect_uri,
+        tenant_id,
+    )
+    .await?;
+    ensure_policy_allowed(&parse_policy_scope(&req.scope)?)?;
+
     // Generate authorization code
     let code: String = rand::thread_rng()
         .sample_iter(&rand::distributions::Alphanumeric)
@@ -3147,6 +3205,10 @@ async fn handle_authorization_code_grant(
         ));
     }
 
+    // Codes from every flow (authorize, headless, social) are redeemed here: with
+    // OAUTH_REGISTERED_CLIENTS_ONLY=on the client must be registered with this redirect.
+    ensure_registered_client(pool, &client_id, &stored_redirect_uri, tenant_id).await?;
+
     // PKCE validation (if code_challenge was provided during authorization)
     if let Some(challenge) = code_challenge {
         let method = code_challenge_method.as_deref().unwrap_or("plain");
@@ -3275,7 +3337,12 @@ async fn handle_authorization_code_grant(
         // Resolve the email before claiming the code so a lookup failure leaves it immediately
         // redeemable.
         let user_repo = UserRepository::new(pool.clone());
-        let email = user_repo.get_email(&user_pubkey, tenant_id).await?;
+        // An account created by an OpenID Connect sign-in has no email: its token carries none,
+        // as the refresh grant already does for such an account.
+        let email = user_repo
+            .find_email(&user_pubkey, tenant_id)
+            .await?
+            .unwrap_or_default();
 
         // Claim, but do not delete, the exchange code. Downstream failures release this claim so
         // the same code can retry.
@@ -4740,6 +4807,17 @@ fn canonical_client_pubkey(raw: &str) -> Result<String, OAuthError> {
 
 /// POST /oauth/connect
 /// User approves/denies the nostr-login connection
+/// Whether `POST /api/oauth/connect` may create its grant, which never names a policy.
+fn nostr_login_grant_allowed(policy_required: bool) -> Result<(), OAuthError> {
+    if policy_required {
+        Err(OAuthError::InvalidRequest(
+            "nostr-login grants carry no policy, and this server requires one".to_string(),
+        ))
+    } else {
+        Ok(())
+    }
+}
+
 pub async fn connect_post(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
@@ -4784,6 +4862,13 @@ pub async fn connect_post(
         )
         .into_response());
     }
+
+    // A nostr-login grant carries no policy: refused when the server requires one.
+    nostr_login_grant_allowed(keycast_core::env_config::authorization_policy_required())?;
+    // A nostr-login grant names no registered client and no policy.
+    keycast_core::oauth_client_policy::ClientPolicyLimits::from_env()
+        .clientless_grant_allowed(None)
+        .map_err(|message| OAuthError::InvalidRequest(message.to_string()))?;
 
     // Extract user public key from JWT token in Authorization header
     let user_pubkey = super::auth::extract_user_for_authorization_management(&headers, tenant_id)
@@ -5008,6 +5093,15 @@ pub async fn poll(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nostr_login_grants_are_refused_while_a_policy_is_required() {
+        assert!(nostr_login_grant_allowed(false).is_ok());
+        assert!(matches!(
+            nostr_login_grant_allowed(true),
+            Err(OAuthError::InvalidRequest(_))
+        ));
+    }
     use std::io::Write;
     use std::sync::{Arc, Mutex};
 

@@ -37,6 +37,13 @@ pub trait CustomPermission: Send + Sync {
     /// A function that returns true if allowed to sign the event.
     fn can_sign(&self, event: &UnsignedEvent) -> bool;
 
+    /// Why this permission refuses to sign `event` (called only after [`Self::can_sign`]
+    /// returned false), in words a client can act on. It is appended to the refusal's message
+    /// (`Operation denied by policy: <reason>`), so it names the rule, never the event's content.
+    fn sign_denial(&self, _event: &UnsignedEvent) -> String {
+        format!("{} refused the event", self.identifier())
+    }
+
     /// A function that returns true if allowed to sign a creator-binding payload.
     ///
     /// This is intentionally separate from [`Self::can_sign`] because the

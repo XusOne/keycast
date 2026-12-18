@@ -17,6 +17,7 @@ use keycast_core::metrics::METRICS;
 use keycast_core::repositories::{
     OAuthAuthorizationRepository, PersonalKeysRepository, PolicyRepository, UserRepository,
 };
+use keycast_core::signature_audit;
 use keycast_core::signing_session::{parse_cache_key, CacheKey, SigningSession};
 use keycast_core::traits::CustomPermission;
 use nostr_sdk::{Event, JsonUtil, Keys, PublicKey, UnsignedEvent};
@@ -90,6 +91,10 @@ impl NostrRpcResponse {
 #[derive(Debug)]
 pub enum RpcError {
     Auth(AuthError),
+    /// The grant was revoked (by its owner, or by the service route that revokes every grant of
+    /// an account). 401 with the words `Authorization revoked`, so a client tells it from an
+    /// expired or bad token, which stays `Auth(InvalidToken)`.
+    AuthorizationRevoked,
     AccountSuspended(String),
     InvalidParams(String),
     UnsupportedMethod(String),
@@ -105,6 +110,10 @@ impl IntoResponse for RpcError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             RpcError::Auth(e) => return e.into_response(),
+            RpcError::AuthorizationRevoked => (
+                StatusCode::UNAUTHORIZED,
+                AUTHORIZATION_REVOKED_MESSAGE.to_string(),
+            ),
             RpcError::AccountSuspended(msg) => (StatusCode::FORBIDDEN, msg),
             RpcError::InvalidParams(msg) => (StatusCode::BAD_REQUEST, msg),
             RpcError::UnsupportedMethod(method) => (
@@ -123,6 +132,18 @@ impl IntoResponse for RpcError {
     }
 }
 
+/// The refusal's words for a revoked grant.
+pub const AUTHORIZATION_REVOKED_MESSAGE: &str = "Authorization revoked";
+
+/// The refusal for a handler whose authorization is no longer valid.
+fn inactive_handler_error(handler: &HttpRpcHandler) -> RpcError {
+    if handler.is_revoked() {
+        RpcError::AuthorizationRevoked
+    } else {
+        RpcError::Auth(AuthError::InvalidToken)
+    }
+}
+
 impl From<AuthError> for RpcError {
     fn from(e: AuthError) -> Self {
         RpcError::Auth(e)
@@ -136,6 +157,9 @@ impl From<HandlerError> for RpcError {
             HandlerError::PermissionDenied => {
                 RpcError::Auth(AuthError::Forbidden("Operation denied by policy".into()))
             }
+            HandlerError::SignDenied(reason) => RpcError::Auth(AuthError::Forbidden(format!(
+                "Operation denied by policy: {reason}"
+            ))),
             HandlerError::InvalidRequest(msg) => RpcError::InvalidParams(msg),
             HandlerError::Signing(msg) => RpcError::SigningFailed(msg),
             HandlerError::Encryption(msg) => RpcError::EncryptionFailed(msg),
@@ -256,12 +280,36 @@ async fn nostr_rpc_inner(
             let unsigned_event = parse_unsigned_event(&req.params)?;
 
             if verified_minor {
-                enforce_minor_dm_sign(&handler, &unsigned_event)?;
+                if let Err(refusal) = enforce_minor_dm_sign(&handler, &unsigned_event) {
+                    if signature_audit::enabled() {
+                        let user_pubkey = handler.user_pubkey_hex();
+                        let signer = http_signer(&handler, tenant_id, &user_pubkey, &headers);
+                        let row = signature_audit::SignatureEvent::for_event(
+                            &signer,
+                            &unsigned_event,
+                            signature_audit::Outcome::Refused {
+                                reason: "minor_dm_gate",
+                            },
+                        );
+                        write_audit_row(pool, &row).await?;
+                    }
+                    return Err(refusal);
+                }
             }
 
+            let audit_event = signature_audit::enabled().then(|| unsigned_event.clone());
+
             // Handler validates expiration, revocation, and permissions (all cached)
-            let signed =
-                observe_handler_operation(&req.method, handler.sign_event(unsigned_event)).await?;
+            let result =
+                observe_handler_operation(&req.method, handler.sign_event(unsigned_event)).await;
+            let signed = match (audit_event, result) {
+                (None, result) => result?,
+                (Some(event), result) => {
+                    let user_pubkey = handler.user_pubkey_hex();
+                    let signer = http_signer(&handler, tenant_id, &user_pubkey, &headers);
+                    record_http_signature(pool, &signer, &event, result).await?
+                }
+            };
 
             tracing::info!(
                 "RPC: Signed event {} kind={}",
@@ -281,8 +329,36 @@ async fn nostr_rpc_inner(
             // Creator-binding payloads are not DMs, so the verified_minor DM
             // containment gate does not apply. Handler validity and custom
             // signing permissions still apply before signing.
-            let signature =
-                observe_handler_operation(&req.method, handler.sign_canonical(payload)).await?;
+            let result =
+                observe_handler_operation(&req.method, handler.sign_canonical(payload)).await;
+            if signature_audit::enabled() {
+                let outcome = match &result {
+                    Ok(_) => Some(signature_audit::Outcome::SignedPayload),
+                    Err(HandlerError::AuthorizationInvalid) => {
+                        Some(signature_audit::Outcome::Refused {
+                            reason: "authorization_invalid",
+                        })
+                    }
+                    Err(HandlerError::PermissionDenied | HandlerError::SignDenied(_)) => {
+                        Some(signature_audit::Outcome::Refused {
+                            reason: "permission_denied",
+                        })
+                    }
+                    Err(_) => None,
+                };
+                if let Some(outcome) = outcome {
+                    let user_pubkey = handler.user_pubkey_hex();
+                    let signer = http_signer(&handler, tenant_id, &user_pubkey, &headers);
+                    let row = signature_audit::SignatureEvent::for_method(
+                        &signer,
+                        "sign_canonical",
+                        None,
+                        outcome,
+                    );
+                    write_audit_row(pool, &row).await?;
+                }
+            }
+            let signature = result?;
 
             tracing::info!(
                 "RPC: Signed creator-binding payload authorization_id={}",
@@ -348,7 +424,7 @@ async fn nostr_rpc_inner(
             // decrypt nothing, so fail the batch rather than emitting N error
             // slots (matches the single-method behavior).
             if !handler.is_valid() {
-                return Err(RpcError::Auth(AuthError::InvalidToken));
+                return Err(inactive_handler_error(&handler));
             }
 
             // Server does BOTH gift-wrap decrypt layers internally, so the client
@@ -386,7 +462,7 @@ async fn nostr_rpc_inner(
             // Whole-batch validity gate, matching nip17_unwrap_batch. The
             // handler primitives still recheck validity at each operation.
             if !handler.is_valid() {
-                return Err(RpcError::Auth(AuthError::InvalidToken));
+                return Err(inactive_handler_error(&handler));
             }
 
             // A restricted account may only send a plain reply to moderation.
@@ -419,6 +495,22 @@ async fn nostr_rpc_inner(
             let operation_timer = HttpRpcOperationTimer::start(&req.method);
             let results = wrap_gift_wrap_batch(&handler, &batch.rumor, &batch.recipients).await;
             operation_timer.finish(batch_operation_outcome(&results));
+
+            // Each gift wrap carries a kind 13 seal signed with the person's key: one audit
+            // row per wrap, all written before the answer.
+            if signature_audit::enabled() {
+                let user_pubkey = handler.user_pubkey_hex();
+                let signer = http_signer(&handler, tenant_id, &user_pubkey, &headers);
+                for wrap_id in gift_wrap_ids(&results) {
+                    let row = signature_audit::SignatureEvent::for_method(
+                        &signer,
+                        "nip17_wrap",
+                        Some(13),
+                        signature_audit::Outcome::Signed { event_id: wrap_id },
+                    );
+                    write_audit_row(pool, &row).await?;
+                }
+            }
 
             // One coalesced activity update for the whole RPC request.
             log_activity(&auth_state, handler.is_oauth(), handler.authorization_id());
@@ -499,7 +591,7 @@ fn map_repo_error(context: &str, error: keycast_core::repositories::RepositoryEr
 fn http_rpc_outcome(response: &Result<Json<NostrRpcResponse>, RpcError>) -> &'static str {
     match response {
         Ok(_) => "success",
-        Err(RpcError::Auth(_)) => "auth_error",
+        Err(RpcError::Auth(_)) | Err(RpcError::AuthorizationRevoked) => "auth_error",
         Err(RpcError::InvalidParams(_))
         | Err(RpcError::UnsupportedMethod(_))
         | Err(RpcError::SigningFailed(_))
@@ -510,6 +602,79 @@ fn http_rpc_outcome(response: &Result<Json<NostrRpcResponse>, RpcError>) -> &'st
         Err(RpcError::Timeout(_)) => "timeout",
         Err(RpcError::Internal(_)) => "server_error",
     }
+}
+
+/// Who signs on this request, for the audit.
+fn http_signer<'a>(
+    handler: &HttpRpcHandler,
+    tenant_id: i64,
+    user_pubkey: &'a str,
+    headers: &'a HeaderMap,
+) -> signature_audit::Signer<'a> {
+    signature_audit::Signer {
+        tenant_id,
+        user_pubkey,
+        authorization_id: handler.authorization_id(),
+        is_oauth: handler.is_oauth(),
+        transport: signature_audit::Transport::Http,
+        request_id: headers
+            .get("x-request-id")
+            .and_then(|value| value.to_str().ok()),
+    }
+}
+
+/// Append an audit row, or withhold the answer when it cannot be written.
+async fn write_audit_row(
+    pool: &sqlx::PgPool,
+    row: &signature_audit::SignatureEvent,
+) -> Result<(), RpcError> {
+    signature_audit::record(pool, row).await.map_err(|error| {
+        tracing::error!(error = %error, "signature audit write failed; withholding the answer");
+        RpcError::Internal("signature audit unavailable".to_string())
+    })
+}
+
+/// The ids of the gift wraps in a `nip17_wrap_batch` answer (the public event that carries
+/// each seal the person signed).
+fn gift_wrap_ids(results: &[JsonValue]) -> Vec<String> {
+    results
+        .iter()
+        .filter_map(|slot| slot.get("gift_wrap")?.get("id")?.as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Record a `sign_event` attempt (signed, or refused by authorization or policy) before
+/// answering. A signature the audit could not record is not handed out.
+async fn record_http_signature(
+    pool: &sqlx::PgPool,
+    signer: &signature_audit::Signer<'_>,
+    event: &nostr_sdk::UnsignedEvent,
+    result: Result<nostr_sdk::Event, HandlerError>,
+) -> Result<nostr_sdk::Event, RpcError> {
+    let outcome = match &result {
+        Ok(signed) => signature_audit::Outcome::Signed {
+            event_id: signed.id.to_hex(),
+        },
+        Err(HandlerError::AuthorizationInvalid) => signature_audit::Outcome::Refused {
+            reason: "authorization_invalid",
+        },
+        Err(HandlerError::PermissionDenied | HandlerError::SignDenied(_)) => {
+            signature_audit::Outcome::Refused {
+                reason: "permission_denied",
+            }
+        }
+        // Malformed requests and internal failures sign nothing and are not policy decisions.
+        Err(_) => return result.map_err(RpcError::from),
+    };
+    let row = signature_audit::SignatureEvent::for_event(signer, event, outcome);
+    if let Err(error) = signature_audit::record(pool, &row).await {
+        tracing::error!(error = %error, "signature audit write failed; withholding the answer");
+        return Err(RpcError::Internal(
+            "signature audit unavailable".to_string(),
+        ));
+    }
+    result.map_err(RpcError::from)
 }
 
 async fn observe_handler_operation<T>(
@@ -525,7 +690,11 @@ async fn observe_handler_operation<T>(
 fn handler_operation_outcome<T>(result: &Result<T, HandlerError>) -> &'static str {
     match result {
         Ok(_) => "success",
-        Err(HandlerError::AuthorizationInvalid | HandlerError::PermissionDenied) => "auth_error",
+        Err(
+            HandlerError::AuthorizationInvalid
+            | HandlerError::PermissionDenied
+            | HandlerError::SignDenied(_),
+        ) => "auth_error",
         Err(
             HandlerError::InvalidRequest(_)
             | HandlerError::Signing(_)
@@ -789,7 +958,7 @@ pub(crate) async fn invalidate_account_status_cache(
 fn http_rpc_outcome_for_status_check(result: &Result<AccountGate, RpcError>) -> &'static str {
     match result {
         Ok(_) => "success",
-        Err(RpcError::Auth(_)) => "auth_error",
+        Err(RpcError::Auth(_)) | Err(RpcError::AuthorizationRevoked) => "auth_error",
         Err(RpcError::AccountSuspended(_)) => "account_restricted",
         Err(RpcError::Unavailable(_)) => "unavailable",
         Err(_) => "error",
@@ -1079,25 +1248,26 @@ fn authorization_is_active(
 }
 
 /// How long a cached OAuth handler uses its loaded revocation and expiry before
-/// [`cached_authorization_still_active`] reads them again. This bounds how long a
+/// [`cached_authorization_refusal`] reads them again. This bounds how long a
 /// revocation made on another instance takes to apply here.
 const AUTHORIZATION_RECHECK_INTERVAL: Duration = Duration::from_secs(5);
 
 /// Recheck a cached OAuth handler's authorization against the database, at most
 /// once per [`AUTHORIZATION_RECHECK_INTERVAL`] per handler.
 ///
-/// Returns false when the authorization is revoked, expired, or no longer exists
-/// in this tenant. Other handlers have no authorization row and always pass.
-async fn cached_authorization_still_active(
+/// Returns the refusal when the authorization is revoked (`AuthorizationRevoked`), expired or
+/// no longer exists in this tenant (`InvalidToken`). Other handlers have no authorization row
+/// and always pass.
+async fn cached_authorization_refusal(
     handler: &HttpRpcHandler,
     pool: &sqlx::PgPool,
     tenant_id: i64,
-) -> Result<bool, RpcError> {
+) -> Result<Option<RpcError>, RpcError> {
     if !handler.is_oauth() || !handler.claim_authorization_recheck(AUTHORIZATION_RECHECK_INTERVAL) {
-        return Ok(true);
+        return Ok(None);
     }
     let Ok(authorization_id) = i32::try_from(handler.authorization_id()) else {
-        return Ok(false);
+        return Ok(Some(RpcError::Auth(AuthError::InvalidToken)));
     };
     let validity = OAuthAuthorizationRepository::new(pool.clone())
         .find_validity_for_tenant(authorization_id, tenant_id)
@@ -1106,8 +1276,11 @@ async fn cached_authorization_still_active(
             handler.mark_authorization_recheck_due();
             map_repo_error("rechecking authorization", e)
         })?;
-    Ok(validity
-        .is_some_and(|(revoked_at, expires_at)| authorization_is_active(revoked_at, expires_at)))
+    Ok(match validity {
+        Some((Some(_), _)) => Some(RpcError::AuthorizationRevoked),
+        Some((None, expires_at)) if authorization_is_active(None, expires_at) => None,
+        _ => Some(RpcError::Auth(AuthError::InvalidToken)),
+    })
 }
 
 /// The earlier of two optional expiries; `None` means no expiry.
@@ -1136,7 +1309,11 @@ async fn build_handler_for_owned_authorization(
     // A revoked or expired authorization cannot sign, so reject it before the
     // policy and key queries and the key decrypt.
     if !owned.is_active() {
-        return Err(RpcError::Auth(AuthError::InvalidToken));
+        return Err(if owned.revoked_at().is_some() {
+            RpcError::AuthorizationRevoked
+        } else {
+            RpcError::Auth(AuthError::InvalidToken)
+        });
     }
 
     let key_manager = auth_state.state.key_manager.as_ref();
@@ -1434,7 +1611,7 @@ async fn get_handler(
                 .http_handler_cache
                 .invalidate(&blake3_key)
                 .await;
-            return Err(RpcError::Auth(AuthError::InvalidToken));
+            return Err(inactive_handler_error(&handler));
         }
 
         // On cache hit, enforce DPoP binding from cached UCAN cnf.jkt.
@@ -1442,13 +1619,13 @@ async fn get_handler(
         enforce_cached_dpop_binding(&handler, headers, &htu).await?;
 
         // The cached revocation state is from load time; reread it periodically.
-        if !cached_authorization_still_active(&handler, pool, tenant_id).await? {
+        if let Some(refusal) = cached_authorization_refusal(&handler, pool, tenant_id).await? {
             auth_state
                 .state
                 .http_handler_cache
                 .invalidate(&blake3_key)
                 .await;
-            return Err(RpcError::Auth(AuthError::InvalidToken));
+            return Err(refusal);
         }
 
         // Cache hit! Skip full UCAN verification
@@ -1543,7 +1720,7 @@ async fn get_handler(
     };
 
     if !handler.is_valid() {
-        return Err(RpcError::Auth(AuthError::InvalidToken));
+        return Err(inactive_handler_error(&handler));
     }
 
     // Insert into cache with BLAKE3(token) as key
@@ -1864,6 +2041,19 @@ fn log_activity(auth_state: &AuthState, is_oauth: bool, authorization_id: i64) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn gift_wrap_ids_come_from_successful_slots_only() {
+        let results = vec![
+            serde_json::json!({ "gift_wrap": { "id": "a".repeat(64), "kind": 1059 } }),
+            serde_json::json!({ "error": "invalid_recipient" }),
+            serde_json::json!({ "gift_wrap": { "id": "b".repeat(64), "kind": 1059 } }),
+        ];
+        assert_eq!(
+            gift_wrap_ids(&results),
+            vec!["a".repeat(64), "b".repeat(64)]
+        );
+    }
     use base64::engine::general_purpose::URL_SAFE_NO_PAD;
     use p256::ecdsa::signature::Signer;
     use p256::ecdsa::{Signature as P256Signature, SigningKey};
