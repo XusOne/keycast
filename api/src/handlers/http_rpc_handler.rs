@@ -746,10 +746,22 @@ pub fn new_http_handler_cache() -> HttpHandlerCache {
 
     tracing::info!("HTTP handler cache capacity: {}", cache_size);
 
-    Cache::builder()
-        .max_capacity(cache_size)
-        .time_to_idle(std::time::Duration::from_secs(3600)) // 1 hour idle timeout
-        .build()
+    build_http_handler_cache(
+        cache_size,
+        keycast_core::env_config::signing_key_cache_ttl(),
+    )
+}
+
+/// A handler holds the user's decrypted key: dropped after an hour idle, and, when
+/// `SIGNING_KEY_CACHE_TTL_SECS` is set, after `ttl` however busy.
+fn build_http_handler_cache(capacity: u64, ttl: Option<std::time::Duration>) -> HttpHandlerCache {
+    let builder = Cache::builder()
+        .max_capacity(capacity)
+        .time_to_idle(std::time::Duration::from_secs(3600)); // 1 hour idle timeout
+    match ttl {
+        Some(ttl) => builder.time_to_live(ttl).build(),
+        None => builder.build(),
+    }
 }
 
 /// Insert handler into cache under both keys for dual-path lookups
@@ -765,6 +777,29 @@ pub async fn insert_handler_dual_key(cache: &HttpHandlerCache, handler: Arc<Http
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cached_handlers_have_a_bounded_lifetime_as_well_as_an_idle_timeout() {
+        let unbounded = build_http_handler_cache(10, None);
+        assert_eq!(unbounded.policy().time_to_live(), None);
+        assert_eq!(
+            unbounded.policy().time_to_idle(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+        let cache = build_http_handler_cache(10, Some(std::time::Duration::from_secs(900)));
+        assert_eq!(
+            cache.policy().time_to_live(),
+            Some(std::time::Duration::from_secs(900))
+        );
+        assert_eq!(
+            cache.policy().time_to_idle(),
+            Some(std::time::Duration::from_secs(3600))
+        );
+        assert_eq!(
+            new_http_handler_cache().policy().time_to_live(),
+            keycast_core::env_config::signing_key_cache_ttl()
+        );
+    }
 
     #[tokio::test]
     async fn nip04_decrypt_rejects_content_with_a_malformed_iv() {
