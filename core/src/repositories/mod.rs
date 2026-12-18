@@ -37,6 +37,7 @@ pub use email_marketing::EmailMarketingConsent;
 pub use error::RepositoryError;
 pub use oauth_authorization::{
     CreateOAuthAuthorizationParams, OAuthAuthorizationRepository, RememberedAuthorization,
+    RevokedAuthorization,
 };
 pub use oauth_code::{
     FinalizedPendingRegistration, MaterializePendingRegistrationOutcome, OAuthCodeData,

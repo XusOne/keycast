@@ -13,7 +13,7 @@ use tower::{timeout::error::Elapsed, ServiceBuilder};
 use crate::api::http::{
     admin, ap, atproto, atproto_oauth, auth, claim, email_marketing, expensive_work, headless,
     metrics, nostr_rpc, oauth, oauth_device, og_diviner, policies, retention, service_deletion,
-    service_provisioning, social_login, teams,
+    service_grant_revocation, service_provisioning, social_login, teams,
 };
 use crate::email_delivery::EmailDeliveryService;
 use crate::state::KeycastState;
@@ -388,6 +388,14 @@ pub fn api_routes(
         .route(
             "/admin/users/:pubkey/deletion",
             post(service_deletion::delete_account_service),
+        )
+        .route(
+            "/admin/grants/revoke",
+            post(service_grant_revocation::revoke_grants_service),
+        )
+        .route(
+            "/admin/users/:pubkey/grants/revoke",
+            post(service_grant_revocation::revoke_user_grants_service),
         )
         .route(
             "/admin/create-minor-account",

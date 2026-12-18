@@ -87,6 +87,27 @@ impl UserIdentityRepository {
         .map_err(Into::into)
     }
 
+    /// The account linked to a provider subject, by the provider's stored name (e.g.
+    /// `google`). For callers that receive the provider as data, such as a service that
+    /// revokes an identity's grants.
+    pub async fn find_pubkey_by_provider_name(
+        &self,
+        tenant_id: i64,
+        provider: &str,
+        subject: &str,
+    ) -> Result<Option<String>, RepositoryError> {
+        sqlx::query_scalar(
+            "SELECT user_pubkey FROM user_identities
+             WHERE tenant_id = $1 AND provider = $2 AND subject = $3",
+        )
+        .bind(tenant_id)
+        .bind(provider)
+        .bind(subject)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(Into::into)
+    }
+
     /// Record a sign-in through an already linked subject.
     ///
     /// Keeps the last email the provider reported when it sent one.
