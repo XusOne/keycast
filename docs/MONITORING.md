@@ -87,6 +87,13 @@ gcloud error-reporting events list --project=openvine-co
    - A panic outside request handling (the NIP-46 signer, cluster coordination, background writers) is logged with `event="fatal_panic"` and still exits the process
    - Alert when the counter grows: the instance keeps serving, so a restart no longer signals the failure
 
+7. **Signatures** (from `GET /api/metrics`)
+   - `keycast_signatures_total{transport="http"|"nip46",outcome="..."}` counts requests to sign with a person's key. Each recipient of a `nip17_wrap_batch` counts as one
+   - `outcome="signed"`; `"refused"` by the authorization, the policy or an account gate; `"failed"` for a malformed request or an internal failure
+   - `outcome="rate_limited"`: the person spent `SIGNING_RATE_PER_MIN`. The log event `signing_rate.limited` names the tenant and pubkey, which the metric never carries
+   - `outcome="rate_unavailable"`: Redis did not answer, so nothing was signed
+   - Alert on the last two with [`monitoring/prometheus/signing.rules.yaml`](../monitoring/prometheus/signing.rules.yaml)
+
 ## Health Checks
 
 ### API Health Endpoint

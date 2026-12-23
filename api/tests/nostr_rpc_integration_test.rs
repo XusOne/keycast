@@ -489,12 +489,13 @@ async fn load_handler_from_db(
     #[allow(clippy::type_complexity)]
     let auth_data: Option<(
         i32,
+        i64,
         String,
         Option<String>,
         Option<chrono::DateTime<chrono::Utc>>,
         Option<chrono::DateTime<chrono::Utc>>,
     )> = sqlx::query_as(
-        "SELECT id, user_pubkey, authorization_handle, expires_at, revoked_at
+        "SELECT id, tenant_id, user_pubkey, authorization_handle, expires_at, revoked_at
          FROM oauth_authorizations
          WHERE bunker_public_key = $1",
     )
@@ -503,7 +504,7 @@ async fn load_handler_from_db(
     .await
     .map_err(|e| format!("Database error: {}", e))?;
 
-    let (auth_id, user_pubkey, auth_handle_opt, expires_at, revoked_at) =
+    let (auth_id, tenant_id, user_pubkey, auth_handle_opt, expires_at, revoked_at) =
         auth_data.ok_or_else(|| "No authorization found".to_string())?;
 
     // Get user's encrypted secret key
@@ -540,6 +541,7 @@ async fn load_handler_from_db(
     // Create handler with cached metadata and cache keys (no permissions = full access)
     Ok(Arc::new(HttpRpcHandler::new(
         session,
+        tenant_id,
         auth_id as i64,
         expires_at,
         revoked_at,

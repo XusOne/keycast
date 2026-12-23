@@ -1,6 +1,7 @@
 // ABOUTME: Typed error handling for the signer daemon
 // ABOUTME: Replaces Box<dyn Error> with structured error types for better debugging and handling
 
+use keycast_core::signing_rate::SigningRateError;
 use keycast_core::types::authorization::AuthorizationError;
 use nostr_sdk::prelude::*;
 use thiserror::Error;
@@ -27,6 +28,10 @@ pub enum SignerError {
     /// Permission check failed - request not allowed by policy
     #[error("Permission denied: {0}")]
     PermissionDenied(String),
+
+    /// The person's signing rate is spent (`rate_limited`), or could not be checked
+    #[error("{0}")]
+    SigningRate(#[from] SigningRateError),
 
     /// Failed to convert permission configuration
     #[error("Invalid permission config: {0}")]
@@ -134,6 +139,7 @@ impl SignerError {
         matches!(
             self,
             Self::PermissionDenied(_)
+                | Self::SigningRate(SigningRateError::Limited { .. })
                 | Self::MissingParameter(_)
                 | Self::InvalidKey(_)
                 | Self::InvalidRequest(_)
@@ -155,6 +161,9 @@ mod tests {
         assert!(SignerError::MissingParameter("pubkey").is_expected_client_denial());
         assert!(SignerError::invalid_key("bad hex").is_expected_client_denial());
         assert!(SignerError::invalid_request("malformed").is_expected_client_denial());
+        let limited = SignerError::from(SigningRateError::Limited { retry_after: 5 });
+        assert!(limited.is_expected_client_denial());
+        assert_eq!(limited.to_string(), "rate_limited");
     }
 
     #[test]
@@ -165,6 +174,7 @@ mod tests {
         assert!(!SignerError::encryption("crypto failed").is_expected_client_denial());
         assert!(!SignerError::data_corruption("bad row").is_expected_client_denial());
         assert!(!SignerError::relay("relay down").is_expected_client_denial());
+        assert!(!SignerError::from(SigningRateError::Unavailable).is_expected_client_denial());
         assert!(!SignerError::invalid_permission("bad policy").is_expected_client_denial());
     }
 }

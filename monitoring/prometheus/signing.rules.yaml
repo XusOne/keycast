@@ -1,0 +1,26 @@
+# Prometheus alert rules for signatures made with a person's key.
+# Load as a rule file, or copy `groups` into the spec of a PrometheusRule.
+# Test: promtool test rules signing.rules.test.yaml
+groups:
+  - name: keycast-signing
+    rules:
+      - alert: KeycastSigningRateLimited
+        expr: sum by (transport) (increase(keycast_signatures_total{outcome="rate_limited"}[10m])) > 0
+        labels:
+          severity: warning
+        annotations:
+          summary: A person's key hit the signing rate limit over {{ $labels.transport }}
+          description: >-
+            Signatures were refused as rate_limited in the last 10 minutes. A person rarely
+            signs that fast, so check for a stolen grant or a client stuck in a loop. The log
+            event signing_rate.limited names the tenant and pubkey; the signature audit, when
+            on, names the authorization to revoke.
+      - alert: KeycastSigningRateUnavailable
+        expr: sum by (transport) (increase(keycast_signatures_total{outcome="rate_unavailable"}[5m])) > 0
+        labels:
+          severity: critical
+        annotations:
+          summary: Signing over {{ $labels.transport }} is refused because Redis does not answer
+          description: >-
+            The signing rate limit could not be checked, so signatures are refused. Restore
+            Redis; the log event signing_rate.unavailable has the error.

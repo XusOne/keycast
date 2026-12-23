@@ -1,0 +1,48 @@
+# Run: promtool test rules signing.rules.test.yaml
+rule_files:
+  - signing.rules.yaml
+evaluation_interval: 1m
+tests:
+  - name: refusals raise their own alert, and it clears after the window
+    interval: 1m
+    input_series:
+      - series: keycast_signatures_total{transport="http",outcome="signed",instance="a"}
+        values: 0+50x40
+      - series: keycast_signatures_total{transport="http",outcome="rate_limited",instance="a"}
+        values: 0x5 3x34
+      - series: keycast_signatures_total{transport="nip46",outcome="rate_unavailable",instance="a"}
+        values: 0x20 1x19
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: KeycastSigningRateLimited
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: KeycastSigningRateLimited
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              transport: http
+            exp_annotations:
+              summary: A person's key hit the signing rate limit over http
+              description: >-
+                Signatures were refused as rate_limited in the last 10 minutes. A person rarely
+                signs that fast, so check for a stolen grant or a client stuck in a loop. The log
+                event signing_rate.limited names the tenant and pubkey; the signature audit, when
+                on, names the authorization to revoke.
+      - eval_time: 8m
+        alertname: KeycastSigningRateUnavailable
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: KeycastSigningRateLimited
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: KeycastSigningRateUnavailable
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              transport: nip46
+            exp_annotations:
+              summary: Signing over nip46 is refused because Redis does not answer
+              description: >-
+                The signing rate limit could not be checked, so signatures are refused. Restore
+                Redis; the log event signing_rate.unavailable has the error.

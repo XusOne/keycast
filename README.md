@@ -265,6 +265,14 @@ Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --b
 |----------|---------|-------------|
 | `SIGNATURE_AUDIT` | *(off)* | `on` appends a row to `signature_events` for every signature made with a person's key over HTTP RPC and NIP-46, before the answer: `sign_event` (signed, or refused by authorization, policy or the minor DM gate), `sign_canonical` (creator-binding payloads, no kind or id) and `nip17_wrap_batch` (one row per gift wrap, kind 13, the gift wrap's id). Columns: tenant, user pubkey, authorization, transport, method, kind, event id, the relay of a relay AUTH event, the `h` group, outcome and reason, request id. Never content, other tags or keys. If the row cannot be written, the answer is withheld. Triggers refuse `UPDATE`, `DELETE` and `TRUNCATE`, except in a transaction that sets `keycast.signature_events_retention = 'on'`. Not covered: the older `POST /api/user/sign` route; a deployment that needs every signature audited does not expose it |
 
+### Signing rate limit
+
+| Variable | Default | Description |
+|----------|---------|-------------|
+| `SIGNING_RATE_PER_MIN` | *(off)* | Signatures a person's key may make in any 60 seconds, from 1 to 10000; `60` suits a person using a chat client. Any other value stops the start. One budget per tenant and pubkey, kept in Redis, so it holds across instances and covers HTTP RPC (`sign_event`, `sign_canonical`, each recipient of `nip17_wrap_batch`), `POST /api/user/sign` and NIP-46 together. A request refused by authorization or policy costs nothing, and neither does a refused signature. Over the limit: HTTP answers 429 `rate_limited` with `Retry-After`, a `nip17_wrap_batch` recipient gets `{"error":"rate_limited"}` in its slot, NIP-46 answers the error `rate_limited`, and the signature audit records the refusal. If Redis does not answer, nothing is signed (HTTP 503). Encryption and decryption are not counted |
+
+`GET /api/metrics` counts every request in `keycast_signatures_total{transport,outcome}`, with the limit on or off. Alert rules are in [`monitoring/prometheus/signing.rules.yaml`](monitoring/prometheus/signing.rules.yaml).
+
 ### Sign-in through an OpenID Connect issuer
 
 Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` sends the person to the issuer (code flow, PKCE S256, `state`, `nonce`), and `GET /api/oidc/callback` redeems the code, verifies the RS256 ID token against the issuer's JWKS (issuer, audience, expiry, issue time, nonce), maps the subject to an account and sets the session cookie. A first sign-in creates an account with a fresh key and no email; identities are stored as provider `oidc:<OIDC_PROVIDER_ID>`, so they never merge with other accounts by email. A half-configured issuer stops the server at start.

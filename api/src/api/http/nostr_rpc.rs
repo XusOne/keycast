@@ -13,11 +13,12 @@ use axum::{
 use base64::prelude::*;
 use chrono::{DateTime, Utc};
 use keycast_core::creator_binding::MAX_CREATOR_BINDING_PAYLOAD_BYTES;
-use keycast_core::metrics::METRICS;
+use keycast_core::metrics::{SignatureOutcome, METRICS};
 use keycast_core::repositories::{
     OAuthAuthorizationRepository, PersonalKeysRepository, PolicyRepository, UserRepository,
 };
 use keycast_core::signature_audit;
+use keycast_core::signing_rate::SigningRateError;
 use keycast_core::signing_session::{parse_cache_key, CacheKey, SigningSession};
 use keycast_core::traits::CustomPermission;
 use nostr_sdk::{Event, JsonUtil, Keys, PublicKey, UnsignedEvent};
@@ -96,6 +97,10 @@ pub enum RpcError {
     /// expired or bad token, which stays `Auth(InvalidToken)`.
     AuthorizationRevoked,
     AccountSuspended(String),
+    /// The person's signing rate is spent: 429 `rate_limited` with `Retry-After`.
+    RateLimited {
+        retry_after: u32,
+    },
     InvalidParams(String),
     UnsupportedMethod(String),
     SigningFailed(String),
@@ -110,6 +115,14 @@ impl IntoResponse for RpcError {
     fn into_response(self) -> Response {
         let (status, message) = match self {
             RpcError::Auth(e) => return e.into_response(),
+            RpcError::RateLimited { retry_after } => {
+                return (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    [("Retry-After", retry_after.to_string())],
+                    Json(NostrRpcResponse::error("rate_limited")),
+                )
+                    .into_response()
+            }
             RpcError::AuthorizationRevoked => (
                 StatusCode::UNAUTHORIZED,
                 AUTHORIZATION_REVOKED_MESSAGE.to_string(),
@@ -160,6 +173,12 @@ impl From<HandlerError> for RpcError {
             HandlerError::SignDenied(reason) => RpcError::Auth(AuthError::Forbidden(format!(
                 "Operation denied by policy: {reason}"
             ))),
+            HandlerError::SigningRate(SigningRateError::Limited { retry_after }) => {
+                RpcError::RateLimited { retry_after }
+            }
+            HandlerError::SigningRate(error @ SigningRateError::Unavailable) => {
+                RpcError::Unavailable(error.to_string())
+            }
             HandlerError::InvalidRequest(msg) => RpcError::InvalidParams(msg),
             HandlerError::Signing(msg) => RpcError::SigningFailed(msg),
             HandlerError::Encryption(msg) => RpcError::EncryptionFailed(msg),
@@ -281,6 +300,8 @@ async fn nostr_rpc_inner(
 
             if verified_minor {
                 if let Err(refusal) = enforce_minor_dm_sign(&handler, &unsigned_event) {
+                    METRICS
+                        .inc_signature(signature_audit::Transport::Http, SignatureOutcome::Refused);
                     if signature_audit::enabled() {
                         let user_pubkey = handler.user_pubkey_hex();
                         let signer = http_signer(&handler, tenant_id, &user_pubkey, &headers);
@@ -342,6 +363,11 @@ async fn nostr_rpc_inner(
                     Err(HandlerError::PermissionDenied | HandlerError::SignDenied(_)) => {
                         Some(signature_audit::Outcome::Refused {
                             reason: "permission_denied",
+                        })
+                    }
+                    Err(HandlerError::SigningRate(SigningRateError::Limited { .. })) => {
+                        Some(signature_audit::Outcome::Refused {
+                            reason: "rate_limited",
                         })
                     }
                     Err(_) => None,
@@ -510,6 +536,20 @@ async fn nostr_rpc_inner(
                     );
                     write_audit_row(pool, &row).await?;
                 }
+                for _ in results
+                    .iter()
+                    .filter(|slot| slot["error"] == "rate_limited")
+                {
+                    let row = signature_audit::SignatureEvent::for_method(
+                        &signer,
+                        "nip17_wrap",
+                        Some(13),
+                        signature_audit::Outcome::Refused {
+                            reason: "rate_limited",
+                        },
+                    );
+                    write_audit_row(pool, &row).await?;
+                }
             }
 
             // One coalesced activity update for the whole RPC request.
@@ -598,6 +638,7 @@ fn http_rpc_outcome(response: &Result<Json<NostrRpcResponse>, RpcError>) -> &'st
         | Err(RpcError::EncryptionFailed(_))
         | Err(RpcError::DecryptionFailed(_)) => "client_error",
         Err(RpcError::AccountSuspended(_)) => "account_restricted",
+        Err(RpcError::RateLimited { .. }) => "rate_limited",
         Err(RpcError::Unavailable(_)) => "unavailable",
         Err(RpcError::Timeout(_)) => "timeout",
         Err(RpcError::Internal(_)) => "server_error",
@@ -664,6 +705,11 @@ async fn record_http_signature(
                 reason: "permission_denied",
             }
         }
+        Err(HandlerError::SigningRate(SigningRateError::Limited { .. })) => {
+            signature_audit::Outcome::Refused {
+                reason: "rate_limited",
+            }
+        }
         // Malformed requests and internal failures sign nothing and are not policy decisions.
         Err(_) => return result.map_err(RpcError::from),
     };
@@ -700,6 +746,8 @@ fn handler_operation_outcome<T>(result: &Result<T, HandlerError>) -> &'static st
             | HandlerError::Signing(_)
             | HandlerError::Encryption(_),
         ) => "client_error",
+        Err(HandlerError::SigningRate(SigningRateError::Limited { .. })) => "rate_limited",
+        Err(HandlerError::SigningRate(SigningRateError::Unavailable)) => "unavailable",
         Err(HandlerError::Internal(_)) => "server_error",
     }
 }
@@ -1374,6 +1422,7 @@ async fn build_handler_for_owned_authorization(
     // Create handler with cached authorization metadata, permissions, and cache keys
     let handler = Arc::new(HttpRpcHandler::new(
         session,
+        tenant_id,
         owned.auth_id() as i64,
         earliest_expiry(owned.expires_at(), ucan_expires_at),
         owned.revoked_at(),
@@ -1559,6 +1608,7 @@ async fn load_preloaded_user_handler(
     // past the UCAN's lifetime until the entry was idle-evicted.
     let handler = Arc::new(HttpRpcHandler::new(
         session,
+        tenant_id,
         0,               // No authorization_id - this is direct access
         ucan_expires_at, // Stop signing when the UCAN expires (Daniel feedback)
         None,            // Not revoked
@@ -2168,6 +2218,7 @@ mod tests {
         let session = Arc::new(SigningSession::new(keys));
         HttpRpcHandler::new(
             session,
+            1,
             1,
             None,
             None,
