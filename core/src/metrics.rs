@@ -2,6 +2,8 @@
 // ABOUTME: Uses atomic counters that can be incremented from signer and read from API
 
 use crate::bcrypt_admission::{BcryptOperation, BcryptWorkload};
+use crate::signature_audit::Transport;
+use crate::signing_rate::SigningRateError;
 use once_cell::sync::Lazy;
 use std::{
     collections::BTreeMap,
@@ -22,6 +24,50 @@ const HTTP_RPC_OPERATION_DURATION_BUCKETS: [f64; 14] = [
 const HTTP_RPC_ACQUIRE_BUCKETS: [f64; 9] = [0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.5, 1.0, 5.0];
 const BCRYPT_WORKLOADS: usize = BcryptWorkload::ALL.len();
 const BCRYPT_OPERATIONS: usize = BcryptOperation::ALL.len();
+const SIGNATURE_TRANSPORTS: [Transport; 2] = [Transport::Http, Transport::Nip46];
+
+/// What became of a request to sign with a person's key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SignatureOutcome {
+    Signed,
+    /// Refused by the authorization, the policy or an account gate.
+    Refused,
+    /// Refused because the person's signing rate is spent.
+    RateLimited,
+    /// Refused because the signing rate store did not answer.
+    RateUnavailable,
+    /// A malformed request or an internal failure.
+    Failed,
+}
+
+impl SignatureOutcome {
+    pub const ALL: [Self; 5] = [
+        Self::Signed,
+        Self::Refused,
+        Self::RateLimited,
+        Self::RateUnavailable,
+        Self::Failed,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Signed => "signed",
+            Self::Refused => "refused",
+            Self::RateLimited => "rate_limited",
+            Self::RateUnavailable => "rate_unavailable",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+impl From<SigningRateError> for SignatureOutcome {
+    fn from(error: SigningRateError) -> Self {
+        match error {
+            SigningRateError::Limited { .. } => Self::RateLimited,
+            SigningRateError::Unavailable => Self::RateUnavailable,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Ord, PartialOrd)]
 struct AuthRequestKey {
@@ -246,6 +292,9 @@ pub struct Metrics {
     bcrypt_rejected_capacity: [[AtomicU64; BCRYPT_OPERATIONS]; BCRYPT_WORKLOADS],
     bcrypt_rejected_shutdown: [[AtomicU64; BCRYPT_OPERATIONS]; BCRYPT_WORKLOADS],
 
+    // === Signatures made with a person's key ===
+    signatures: [[AtomicU64; SignatureOutcome::ALL.len()]; SIGNATURE_TRANSPORTS.len()],
+
     // === Labeled Auth Metrics ===
     auth_requests_total: Mutex<BTreeMap<AuthRequestKey, u64>>,
     auth_request_durations: Mutex<BTreeMap<AuthDurationKey, AuthDurationMetric>>,
@@ -337,6 +386,7 @@ impl Metrics {
             bcrypt_rejected_shutdown: std::array::from_fn(|_| {
                 std::array::from_fn(|_| AtomicU64::new(0))
             }),
+            signatures: std::array::from_fn(|_| std::array::from_fn(|_| AtomicU64::new(0))),
             // Labeled auth metrics
             auth_requests_total: Mutex::new(BTreeMap::new()),
             auth_request_durations: Mutex::new(BTreeMap::new()),
@@ -819,6 +869,11 @@ impl Metrics {
             &self.bcrypt_rejected_capacity
         };
         metrics[workload.index()][operation.index()].fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// Count one request to sign with a person's key, by what became of it.
+    pub fn inc_signature(&self, transport: Transport, outcome: SignatureOutcome) {
+        self.signatures[transport as usize][outcome as usize].fetch_add(1, Ordering::Relaxed);
     }
 
     /// Count one ATProto OAuth replay-reservation attempt. Labels are
@@ -1328,6 +1383,21 @@ impl Metrics {
         }
 
         output.push_str(
+            "\n# HELP keycast_signatures_total Requests to sign with a person's key, by transport and outcome\n",
+        );
+        output.push_str("# TYPE keycast_signatures_total counter\n");
+        for transport in SIGNATURE_TRANSPORTS {
+            for outcome in SignatureOutcome::ALL {
+                output.push_str(&format!(
+                    "keycast_signatures_total{{transport=\"{}\",outcome=\"{}\"}} {}\n",
+                    transport.as_str(),
+                    outcome.as_str(),
+                    self.signatures[transport as usize][outcome as usize].load(Ordering::Relaxed)
+                ));
+            }
+        }
+
+        output.push_str(
             "\n# HELP keycast_auth_requests_total Auth request outcomes by endpoint and reason\n",
         );
         output.push_str("# TYPE keycast_auth_requests_total counter\n");
@@ -1529,6 +1599,7 @@ fn normalize_http_rpc_outcome(outcome: &str) -> &'static str {
         "auth_error" => "auth_error",
         "client_error" => "client_error",
         "account_restricted" => "account_restricted",
+        "rate_limited" => "rate_limited",
         "unavailable" => "unavailable",
         "timeout" => "timeout",
         "cancelled" => "cancelled",
@@ -1725,9 +1796,22 @@ pub static METRICS: Lazy<Metrics> = Lazy::new(Metrics::new);
 
 #[cfg(test)]
 mod tests {
-    use super::Metrics;
+    use super::{Metrics, SignatureOutcome, Transport};
     use crate::bcrypt_admission::{BcryptOperation, BcryptWorkload};
     use std::time::Duration;
+
+    #[test]
+    fn signatures_render_every_transport_and_outcome_from_zero() {
+        let metrics = Metrics::new();
+        metrics.inc_signature(Transport::Nip46, SignatureOutcome::RateLimited);
+        let output = metrics.to_prometheus();
+        assert_eq!(output.matches("keycast_signatures_total{").count(), 10);
+        assert!(output.contains(
+            "keycast_signatures_total{transport=\"nip46\",outcome=\"rate_limited\"} 1\n"
+        ));
+        assert!(output
+            .contains("keycast_signatures_total{transport=\"http\",outcome=\"rate_limited\"} 0\n"));
+    }
 
     #[test]
     fn test_auth_labeled_metrics_render_prometheus_series() {

@@ -700,6 +700,7 @@ The endpoint is unauthenticated and reads only in-process state, so a scrape doe
 | `keycast_http_rpc_cache_size` | gauge | Current HTTP RPC handlers in cache |
 | `keycast_http_rpc_success_total` | counter | HTTP RPC requests processed successfully |
 | `keycast_http_rpc_request_duration_seconds` | histogram | Total HTTP RPC request latency, labelled `method` and `outcome` |
+| `keycast_signatures_total` | counter | Requests to sign with a person's key, labelled `transport` and `outcome` (`rate_limited` with `SIGNING_RATE_PER_MIN`) |
 | `keycast_http_rpc_operation_duration_seconds` | histogram | Signing, encryption, decryption, and batch latency excluding authentication and account-status checks, labelled `method` and `outcome` |
 | `keycast_http_rpc_status_check_duration_seconds` | histogram | Live account-status check latency, labelled `outcome` |
 | `keycast_http_rpc_db_acquire_duration_seconds` | histogram | Database pool acquisition latency, labelled `operation` and `outcome` |

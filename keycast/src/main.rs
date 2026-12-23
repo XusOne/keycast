@@ -1293,6 +1293,13 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         eprintln!("\n❌ Configuration Error:\n{}\n", e);
         std::process::exit(1);
     }
+    let signing_rate = match keycast_core::signing_rate::limit_from_env() {
+        Ok(limit) => limit,
+        Err(e) => {
+            eprintln!("\n❌ Configuration Error:\n{}\n", e);
+            std::process::exit(1);
+        }
+    };
 
     // Initialize tracing with JSON format in production for GCP Cloud Logging
     let is_production = std::env::var("NODE_ENV").unwrap_or_default() == "production";
@@ -1420,6 +1427,15 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
             ""
         }
     );
+    if let Some(limit) = signing_rate {
+        keycast_core::signing_rate::install(
+            limit,
+            Arc::new(keycast_api::signing_rate_limiter::RedisSigningBudget::new(
+                prefixed_redis.clone(),
+            )),
+        )?;
+        tracing::info!("✔︎ Signing limited to {limit} signatures a minute per person");
+    }
     let email_delivery =
         keycast_api::email_delivery::EmailDeliveryService::from_env(prefixed_redis.clone())
             .map_err(|error| format!("Invalid email delivery configuration: {error}"))?;

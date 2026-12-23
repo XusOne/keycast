@@ -10,8 +10,10 @@ use keycast_core::authorization_channel::{AuthorizationCommand, AuthorizationRec
 use keycast_core::bcrypt_admission::{BcryptAdmission, BcryptAdmissionError};
 use keycast_core::encryption::KeyManager;
 use keycast_core::env_config::configured_positive_usize;
-use keycast_core::metrics::METRICS;
+use keycast_core::metrics::{SignatureOutcome, METRICS};
+use keycast_core::signature_audit::Transport;
 use keycast_core::signing_handler::SigningHandler;
+use keycast_core::signing_rate::{self, SigningRateError};
 use keycast_core::signing_session::canonicalize_event_author;
 use keycast_core::types::authorization::Authorization;
 use keycast_core::types::oauth_authorization::OAuthAuthorization;
@@ -2348,6 +2350,16 @@ fn decrypt_nip46_request(
     }
 }
 
+/// How a `sign_event` attempt counts in `keycast_signatures_total`.
+fn signature_outcome(attempt: &SignerResult<Event>) -> SignatureOutcome {
+    match attempt {
+        Ok(_) => SignatureOutcome::Signed,
+        Err(SignerError::PermissionDenied(_)) => SignatureOutcome::Refused,
+        Err(SignerError::SigningRate(error)) => (*error).into(),
+        Err(_) => SignatureOutcome::Failed,
+    }
+}
+
 #[async_trait]
 impl SigningHandler for Nip46Handler {
     async fn sign_event_direct(
@@ -2371,6 +2383,10 @@ impl SigningHandler for Nip46Handler {
         // Recheck after the awaits: clock-derived expiry can fall due mid-request.
         self.ensure_authorization_active()?;
         let group = self.validate_group_authorization().await?;
+        // Boxed as the core type, which the HTTP route answers as 429 or 503.
+        signing_rate::check(self.tenant_id, &self.user_keys.public_key().to_hex()).await?;
+        // The store may have taken seconds: nothing signs past the expiry.
+        self.ensure_authorization_active()?;
 
         // Canonicalize the pubkey to match the signer keys, matching SigningSession::sign_event behavior.
         // This prevents producing an event where event.pubkey disagrees with the keypair that signed it.
@@ -2479,6 +2495,9 @@ impl Nip46Handler {
             // Recheck after the awaits: clock-derived expiry can fall due mid-request.
             self.ensure_authorization_active()?;
             let group = self.validate_group_authorization().await?;
+            signing_rate::check(self.tenant_id, &self.user_keys.public_key().to_hex()).await?;
+            // The store may have taken seconds: nothing signs past the expiry.
+            self.ensure_authorization_active()?;
 
             // Sign the event with user keys (CPU-bound, use spawn_blocking)
             let signed_event = {
@@ -2504,6 +2523,7 @@ impl Nip46Handler {
             Ok(signed_event)
         }
         .await;
+        METRICS.inc_signature(Transport::Nip46, signature_outcome(&attempt));
         let signed_event = if keycast_core::signature_audit::enabled() {
             self.record_signature(&unsigned_event, &request["id"], attempt)
                 .await?
@@ -2531,13 +2551,16 @@ impl Nip46Handler {
         request_id: &serde_json::Value,
         attempt: SignerResult<Event>,
     ) -> SignerResult<Event> {
-        use keycast_core::signature_audit::{record, Outcome, SignatureEvent, Signer, Transport};
+        use keycast_core::signature_audit::{record, Outcome, SignatureEvent, Signer};
         let outcome = match &attempt {
             Ok(signed) => Outcome::Signed {
                 event_id: signed.id.to_hex(),
             },
             Err(SignerError::PermissionDenied(_)) => Outcome::Refused {
                 reason: "permission_denied",
+            },
+            Err(SignerError::SigningRate(SigningRateError::Limited { .. })) => Outcome::Refused {
+                reason: "rate_limited",
             },
             Err(_) => return attempt,
         };

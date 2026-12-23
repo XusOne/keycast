@@ -29,7 +29,7 @@ use crate::nip98;
 use keycast_core::bcrypt_admission::{
     BcryptAdmission, BcryptAdmissionError, BcryptOperation, BcryptPermit, BcryptWorkload,
 };
-use keycast_core::metrics::METRICS;
+use keycast_core::metrics::{SignatureOutcome, METRICS};
 use keycast_core::password_policy::{validate_new_password, PasswordPolicyError};
 use keycast_core::repositories::{
     AccountStatusWithMinorRow, AuthEventRepository, CreateOAuthAuthorizationParams,
@@ -38,6 +38,8 @@ use keycast_core::repositories::{
     UserRepository, VerifiedMinorRow,
 };
 use keycast_core::secret_pool::SecretPoolError;
+use keycast_core::signature_audit::Transport;
+use keycast_core::signing_rate::{self, SigningRateError};
 use keycast_core::traits::CustomPermission;
 use nostr_sdk::{Keys, PublicKey, ToBech32, UnsignedEvent};
 use rand::Rng;
@@ -4493,6 +4495,38 @@ fn enforce_minor_dm_sign(
     })
 }
 
+/// The answer to a signature refused by the person's signing rate: 429 `rate_limited` with
+/// `Retry-After`, or a retryable 503 when the rate could not be checked.
+fn signing_rate_refusal(error: SigningRateError) -> AuthError {
+    match error {
+        SigningRateError::Limited { retry_after } => AuthError::TooManyRequests {
+            message: error.to_string(),
+            retry_after,
+        },
+        SigningRateError::Unavailable => retryable_service_unavailable(error.to_string(), None),
+    }
+}
+
+/// How a `/user/sign` answer counts in `keycast_signatures_total`; `None` when the caller
+/// was never identified.
+fn signature_outcome<T>(result: &Result<T, AuthError>) -> Option<SignatureOutcome> {
+    Some(match result {
+        Ok(_) => SignatureOutcome::Signed,
+        Err(AuthError::MissingToken | AuthError::InvalidToken | AuthError::TokenExpired) => {
+            return None
+        }
+        Err(AuthError::InvalidCredentials | AuthError::Forbidden(_)) => SignatureOutcome::Refused,
+        Err(AuthError::TooManyRequests { .. }) => SignatureOutcome::RateLimited,
+        // Other services answer 503 too; only the rate's own refusal counts as the rate's.
+        Err(AuthError::ServiceUnavailable { message, .. })
+            if *message == SigningRateError::Unavailable.to_string() =>
+        {
+            SignatureOutcome::RateUnavailable
+        }
+        Err(_) => SignatureOutcome::Failed,
+    })
+}
+
 /// Fast HTTP signing endpoint - sign an event without NIP-46 relay overhead
 /// This is 10-50x faster than NIP-46 for quick operations
 pub async fn sign_event(
@@ -4500,6 +4534,19 @@ pub async fn sign_event(
     State(auth_state): State<super::routes::AuthState>,
     headers: HeaderMap,
     Json(req): Json<SignEventRequest>,
+) -> Result<Json<SignEventResponse>, AuthError> {
+    let result = sign_event_uncounted(tenant, auth_state, headers, req).await;
+    if let Some(outcome) = signature_outcome(&result) {
+        METRICS.inc_signature(Transport::Http, outcome);
+    }
+    result
+}
+
+async fn sign_event_uncounted(
+    tenant: crate::api::tenant::TenantExtractor,
+    auth_state: super::routes::AuthState,
+    headers: HeaderMap,
+    req: SignEventRequest,
 ) -> Result<Json<SignEventResponse>, AuthError> {
     let tenant_id = tenant.0.id;
     let (user_pubkey, redirect_origin, bunker_pubkey) =
@@ -4570,7 +4617,10 @@ pub async fn sign_event(
             let signed_event = handler
                 .sign_event_direct(unsigned_event)
                 .await
-                .map_err(|e| AuthError::Internal(format!("Signing failed: {}", e)))?;
+                .map_err(|e| match e.downcast_ref::<SigningRateError>() {
+                    Some(refused) => signing_rate_refusal(*refused),
+                    None => AuthError::Internal(format!("Signing failed: {}", e)),
+                })?;
 
             let signed_json = serde_json::to_value(&signed_event)
                 .map_err(|e| AuthError::Internal(format!("JSON serialization failed: {}", e)))?;
@@ -4617,6 +4667,10 @@ pub async fn sign_event(
     }
 
     // Permission validation already done above (before fast path check)
+    signing_rate::check(tenant_id, &user_pubkey)
+        .await
+        .map_err(signing_rate_refusal)?;
+
     // Sign the event
     let signed_event = unsigned_event
         .sign(&keys)

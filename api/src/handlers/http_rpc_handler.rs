@@ -3,8 +3,11 @@
 
 use chrono::{DateTime, Utc};
 use keycast_core::creator_binding::validate_creator_binding_payload;
+use keycast_core::metrics::{SignatureOutcome, METRICS};
 use keycast_core::nip59::GiftUnwrapError;
 use keycast_core::secret_types::DecryptedPlaintext;
+use keycast_core::signature_audit::Transport;
+use keycast_core::signing_rate::{self, SigningRateError};
 use keycast_core::signing_session::{CacheKey, SessionError, SigningSession};
 use keycast_core::traits::CustomPermission;
 use moka::future::Cache;
@@ -28,6 +31,9 @@ pub enum HandlerError {
     /// `sign_denial`), never the event's content.
     #[error("permission denied: {0}")]
     SignDenied(String),
+    /// The person's signing rate is spent (`rate_limited`), or could not be checked.
+    #[error("{0}")]
+    SigningRate(#[from] SigningRateError),
     #[error("invalid request: {0}")]
     InvalidRequest(String),
     #[error("signing error: {0}")]
@@ -97,6 +103,9 @@ pub enum WrapError {
     PermissionDenied,
     #[error("rumor encryption failed")]
     EncryptFailed,
+    /// The person's signing rate is spent; the recipient can be retried later.
+    #[error("rate_limited")]
+    RateLimited,
     #[error("seal signing failed")]
     SignFailed,
     #[error("gift wrap construction failed")]
@@ -114,6 +123,7 @@ impl WrapError {
             WrapError::InvalidRumorId => "invalid_rumor_id",
             WrapError::PermissionDenied => "permission_denied",
             WrapError::EncryptFailed => "encrypt_failed",
+            WrapError::RateLimited => "rate_limited",
             WrapError::SignFailed => "sign_failed",
             WrapError::WrapFailed => "wrap_failed",
             WrapError::Internal => "internal",
@@ -139,6 +149,26 @@ fn map_encryption_error(error: SessionError) -> HandlerError {
         SessionError::BlockingTask(_) => blocking_task_failed(),
         other => HandlerError::Encryption(other.to_string()),
     }
+}
+
+/// Count a finished signing request in `keycast_signatures_total`.
+fn count_signature<T>(result: &Result<T, HandlerError>) {
+    let outcome = match result {
+        Ok(_) => SignatureOutcome::Signed,
+        Err(
+            HandlerError::AuthorizationInvalid
+            | HandlerError::PermissionDenied
+            | HandlerError::SignDenied(_),
+        ) => SignatureOutcome::Refused,
+        Err(HandlerError::SigningRate(error)) => (*error).into(),
+        Err(
+            HandlerError::InvalidRequest(_)
+            | HandlerError::Signing(_)
+            | HandlerError::Encryption(_)
+            | HandlerError::Internal(_),
+        ) => SignatureOutcome::Failed,
+    };
+    METRICS.inc_signature(Transport::Http, outcome);
 }
 
 /// Global cap on gift-wrap unwraps running crypto at once, shared across ALL
@@ -171,6 +201,9 @@ static UNWRAP_CRYPTO_PERMITS: Lazy<Arc<Semaphore>> =
 pub struct HttpRpcHandler {
     /// The underlying signing session (pure crypto - just Keys)
     signing: Arc<SigningSession>,
+
+    /// The tenant the person belongs to (their signing rate is counted per tenant)
+    tenant_id: i64,
 
     /// Authorization ID (for logging and audit trails)
     authorization_id: i64,
@@ -210,6 +243,7 @@ impl HttpRpcHandler {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         signing: Arc<SigningSession>,
+        tenant_id: i64,
         authorization_id: i64,
         expires_at: Option<DateTime<Utc>>,
         revoked_at: Option<DateTime<Utc>>,
@@ -222,6 +256,7 @@ impl HttpRpcHandler {
         let user_pubkey = signing.public_key();
         Self {
             signing,
+            tenant_id,
             authorization_id,
             user_pubkey,
             expires_at,
@@ -431,6 +466,12 @@ impl HttpRpcHandler {
     /// previous "Invalid signature" outage is no longer firing — see
     /// `signing_session.rs::sign_event` for the canonicalization itself.
     pub async fn sign_event(&self, unsigned: UnsignedEvent) -> Result<Event, HandlerError> {
+        let result = self.sign_event_uncounted(unsigned).await;
+        count_signature(&result);
+        result
+    }
+
+    async fn sign_event_uncounted(&self, unsigned: UnsignedEvent) -> Result<Event, HandlerError> {
         if !self.is_valid() {
             return Err(HandlerError::AuthorizationInvalid);
         }
@@ -450,14 +491,32 @@ impl HttpRpcHandler {
             );
         }
 
+        self.check_signing_rate().await?;
         self.signing
             .sign_event(unsigned)
             .await
             .map_err(map_signing_error)
     }
 
+    /// Spend one signature of the person's budget, or refuse. Called last before signing, so a
+    /// refused request costs nothing.
+    async fn check_signing_rate(&self) -> Result<(), HandlerError> {
+        signing_rate::check(self.tenant_id, &self.user_pubkey_hex()).await?;
+        // The store may have taken seconds: nothing signs past the expiry.
+        if !self.is_valid() {
+            return Err(HandlerError::AuthorizationInvalid);
+        }
+        Ok(())
+    }
+
     /// Sign a validated creator-binding payload after checking validity and permissions.
     pub async fn sign_canonical(&self, payload: Vec<u8>) -> Result<String, HandlerError> {
+        let result = self.sign_canonical_uncounted(payload).await;
+        count_signature(&result);
+        result
+    }
+
+    async fn sign_canonical_uncounted(&self, payload: Vec<u8>) -> Result<String, HandlerError> {
         if !self.is_valid() {
             return Err(HandlerError::AuthorizationInvalid);
         }
@@ -466,6 +525,7 @@ impl HttpRpcHandler {
             .map_err(|e| HandlerError::InvalidRequest(e.to_string()))?;
         self.validate_sign_creator_binding_permission(&payload)?;
 
+        self.check_signing_rate().await?;
         self.signing
             .sign_canonical(payload)
             .await
@@ -563,7 +623,7 @@ impl HttpRpcHandler {
                     HandlerError::InvalidRequest(_)
                     | HandlerError::Encryption(_)
                     | HandlerError::Signing(_) => WrapError::EncryptFailed,
-                    HandlerError::Internal(_) => WrapError::Internal,
+                    HandlerError::SigningRate(_) | HandlerError::Internal(_) => WrapError::Internal,
                 })?;
 
         let seal = EventBuilder::new(Kind::Seal, ciphertext)
@@ -577,7 +637,9 @@ impl HttpRpcHandler {
             HandlerError::InvalidRequest(_)
             | HandlerError::Signing(_)
             | HandlerError::Encryption(_) => WrapError::SignFailed,
-            HandlerError::Internal(_) => WrapError::Internal,
+            HandlerError::SigningRate(SigningRateError::Limited { .. }) => WrapError::RateLimited,
+            HandlerError::SigningRate(SigningRateError::Unavailable)
+            | HandlerError::Internal(_) => WrapError::Internal,
         })?;
 
         let recipient = *recipient;
@@ -903,6 +965,7 @@ mod tests {
         HttpRpcHandler::new(
             signing,
             1,
+            1,
             expires_at,
             revoked_at,
             permissions,
@@ -1176,6 +1239,7 @@ mod tests {
         let signing = Arc::new(SigningSession::new(keys));
         let handler = HttpRpcHandler::new(
             signing,
+            1,
             1,
             None,
             None,

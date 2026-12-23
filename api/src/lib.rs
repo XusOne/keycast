@@ -13,6 +13,7 @@ pub mod nip98;
 pub mod oidc_identity;
 pub mod redis;
 mod replay_reservation;
+pub mod signing_rate_limiter;
 pub mod social_identity;
 pub mod state;
 pub mod ucan_auth;
