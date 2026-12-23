@@ -63,7 +63,8 @@ pub enum RevocationScope {
 
 /// Constant-time bearer check against the grant-revocation service credential. Like the
 /// deletion credential, it does not fall back to `KEYCAST_SERVICE_TOKEN`: the caller needs
-/// authority to revoke grants only.
+/// authority over grants only. It revokes them, and it sets the channels a grant may sign for
+/// (`member_channels`), which can widen what a person's grants sign.
 pub(super) fn authorize(headers: &HeaderMap) -> Result<(), ApiError> {
     authorize_configured_service_token(
         headers,

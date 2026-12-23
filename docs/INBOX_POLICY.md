@@ -45,6 +45,8 @@ Content-Type: application/json
 - The account need not exist yet; the list waits for it.
 - A signature reads the list from the database, so a change applies to the next one, on every
   instance, without a new grant.
+- The bearer that revokes grants also sets these lists, so whoever holds it can widen the
+  channels a grant signs for, within the policy. It cannot create a grant.
 - `400` for a malformed pubkey, organization or body, `401` for a missing or wrong bearer. An
   applied change writes an `admin_audit_events` row with the count, not the channels.
 

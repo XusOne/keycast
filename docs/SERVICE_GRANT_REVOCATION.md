@@ -46,6 +46,9 @@ The `KEYCAST_GRANT_REVOCATION_SERVICE_TOKEN` bearer, compared in constant time. 
 credential and does not fall back to `KEYCAST_SERVICE_TOKEN`. Unset or empty: every request is
 refused.
 
+The same credential sets a person's channel lists ([INBOX_POLICY.md](INBOX_POLICY.md)), so where a
+policy uses `member_channels` it can also widen what a grant signs.
+
 ## Effect
 
 In one transaction, in the request's tenant:

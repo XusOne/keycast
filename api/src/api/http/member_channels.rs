@@ -2,6 +2,7 @@
 // ABOUTME: Whole-list replacement, read at the next signature by the member_channels permission
 
 use axum::{
+    body::Bytes,
     extract::{Path, State},
     http::HeaderMap,
     Json,
@@ -62,11 +63,14 @@ pub async fn set_member_channels_service(
     State(auth_state): State<AuthState>,
     headers: HeaderMap,
     Path((pubkey, org)): Path<(String, String)>,
-    Json(req): Json<SetMemberChannelsRequest>,
+    body: Bytes,
 ) -> Result<Json<SetMemberChannelsResponse>, ApiError> {
     authorize(&headers)?;
     let pubkey = account_pubkey(&pubkey)?;
     let org = bounded_org(&org)?;
+    // Parsed here, not by an extractor, so that the bearer is checked first.
+    let req: SetMemberChannelsRequest = serde_json::from_slice(&body)
+        .map_err(|error| ApiError::bad_request(format!("invalid body: {error}")))?;
     validate(&req)?;
 
     let tenant_id = tenant.0.id;

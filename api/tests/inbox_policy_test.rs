@@ -381,6 +381,10 @@ async fn a_grant_signs_only_in_the_channels_of_its_person_and_organization() {
     let path = format!("/admin/users/{}/orgs/org-1/channels", own.to_hex());
     let body = json!({ "revision": 9, "channels": ["room-a"] });
     assert_eq!(inbox.call("PUT", &path, "wrong", body.clone()).await.0, 401);
+    // The bearer is checked before the body.
+    let bad = json!({ "revision": "9" });
+    assert_eq!(inbox.call("PUT", &path, "wrong", bad.clone()).await.0, 401);
+    assert_eq!(inbox.call("PUT", &path, SERVICE_TOKEN, bad).await.0, 400);
     // An account that does not exist yet can have a list.
     let path = format!("/admin/users/{}/orgs/org-1/channels", other.to_hex());
     assert_eq!(inbox.call("PUT", &path, SERVICE_TOKEN, body).await.0, 200);
