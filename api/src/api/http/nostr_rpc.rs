@@ -1420,18 +1420,21 @@ async fn build_handler_for_owned_authorization(
     let session = Arc::new(SigningSession::new(user_keys));
 
     // Create handler with cached authorization metadata, permissions, and cache keys
-    let handler = Arc::new(HttpRpcHandler::new(
-        session,
-        tenant_id,
-        owned.auth_id() as i64,
-        earliest_expiry(owned.expires_at(), ucan_expires_at),
-        owned.revoked_at(),
-        permissions,
-        true, // OAuth authorization
-        bunker_key,
-        auth_handle,
-        dpop_cnf_jkt,
-    ));
+    let handler = Arc::new(
+        HttpRpcHandler::new(
+            session,
+            tenant_id,
+            owned.auth_id() as i64,
+            earliest_expiry(owned.expires_at(), ucan_expires_at),
+            owned.revoked_at(),
+            permissions,
+            true, // OAuth authorization
+            bunker_key,
+            auth_handle,
+            dpop_cnf_jkt,
+        )
+        .with_grant(pool.clone()),
+    );
 
     // Note: Caching is done by caller with BLAKE3(token) key, not here
     // This allows skipping UCAN verification entirely on cache hits

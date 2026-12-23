@@ -3497,6 +3497,13 @@ impl UserRepository {
             .execute(&mut **tx)
             .await?;
 
+        // 2b. Forget the channels the person could sign for
+        sqlx::query("DELETE FROM member_channels WHERE user_pubkey = $1 AND tenant_id = $2")
+            .bind(pubkey)
+            .bind(tenant_id)
+            .execute(&mut **tx)
+            .await?;
+
         // 3. Delete AP RSA key material. The FK cascade also handles this, but
         // keeping it explicit preserves account deletion semantics if an older
         // database has not applied the FK-hardening migration yet.

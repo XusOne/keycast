@@ -38,13 +38,16 @@ A grant records the organization its person was signed in to, when the deploymen
 and its grants with no recorded organization (made before grants recorded one, or outside an
 organization sign-in): they may belong to it, so they are never left working. Grants made in
 other organizations stay. Without `org`, every active grant of the account in the tenant is
-revoked. An empty `org`, or one over 255 bytes, is a `400`, never a wider revocation.
+revoked. An empty or `null` `org`, or one over 255 bytes, is refused, never a wider revocation.
 
 ## Authentication
 
 The `KEYCAST_GRANT_REVOCATION_SERVICE_TOKEN` bearer, compared in constant time. It is its own
 credential and does not fall back to `KEYCAST_SERVICE_TOKEN`. Unset or empty: every request is
 refused.
+
+The same credential sets a person's channel lists ([INBOX_POLICY.md](INBOX_POLICY.md)), so where a
+policy uses `member_channels` it can also widen what a grant signs.
 
 ## Effect
 

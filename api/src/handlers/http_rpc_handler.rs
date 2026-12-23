@@ -3,6 +3,7 @@
 
 use chrono::{DateTime, Utc};
 use keycast_core::creator_binding::validate_creator_binding_payload;
+use keycast_core::grant_scope::{sign_refusal, GrantRef};
 use keycast_core::metrics::{SignatureOutcome, METRICS};
 use keycast_core::nip59::GiftUnwrapError;
 use keycast_core::secret_types::DecryptedPlaintext;
@@ -236,6 +237,10 @@ pub struct HttpRpcHandler {
     /// When the authorization's revocation and expiry were last read from the
     /// database. `None` means a recheck is due.
     authorization_checked_at: Mutex<Option<Instant>>,
+
+    /// Where to read the grant's organization and channels, for the permissions that need them.
+    /// `None` for a handler without an OAuth grant: those permissions then refuse.
+    grant_pool: Option<sqlx::PgPool>,
 }
 
 impl HttpRpcHandler {
@@ -267,7 +272,15 @@ impl HttpRpcHandler {
             authorization_handle,
             dpop_cnf_jkt,
             authorization_checked_at: Mutex::new(Some(Instant::now())),
+            grant_pool: None,
         }
+    }
+
+    /// Let permissions read the scope of this handler's OAuth grant.
+    #[must_use]
+    pub fn with_grant(mut self, pool: sqlx::PgPool) -> Self {
+        self.grant_pool = Some(pool);
+        self
     }
 
     /// Claim the authorization recheck if `interval` has passed since the last one.
@@ -327,11 +340,15 @@ impl HttpRpcHandler {
         empty_permissions_result_when(keycast_core::env_config::empty_permissions_allow_all())
     }
 
-    /// Validate signing permission against cached policy rules (no DB hit)
+    /// Validate signing permission against cached policy rules. Reads the database only when a
+    /// rule needs the grant's organization or channels.
     ///
     /// Returns Ok(()) if signing is allowed, Err if denied.
     /// Uses AND logic: ALL permissions must allow for the operation to proceed.
-    pub fn validate_sign_permission(&self, event: &UnsignedEvent) -> Result<(), HandlerError> {
+    pub async fn validate_sign_permission(
+        &self,
+        event: &UnsignedEvent,
+    ) -> Result<(), HandlerError> {
         // Empty permissions = full access (permissive default), unless the deployment
         // requires a policy on every grant.
         if self.permissions.is_empty() {
@@ -339,9 +356,21 @@ impl HttpRpcHandler {
         }
 
         // All permissions must allow (defense-in-depth); the first that refuses says why.
-        match self.permissions.iter().find(|p| !p.can_sign(event)) {
-            None => Ok(()),
-            Some(p) => Err(HandlerError::SignDenied(p.sign_denial(event))),
+        let bunker_pubkey = hex::encode(self.bunker_pubkey);
+        let grant = self.grant_pool.as_ref().map(|pool| GrantRef {
+            pool,
+            tenant_id: self.tenant_id,
+            bunker_pubkey: &bunker_pubkey,
+        });
+        match sign_refusal(&self.permissions, event, grant).await {
+            Ok(None) => Ok(()),
+            Ok(Some(refusal)) => Err(HandlerError::SignDenied(refusal.reason)),
+            Err(error) => {
+                tracing::error!(%error, "could not load the grant's scope; nothing is signed");
+                Err(HandlerError::Internal(
+                    "grant scope unavailable".to_string(),
+                ))
+            }
         }
     }
 
@@ -476,7 +505,7 @@ impl HttpRpcHandler {
             return Err(HandlerError::AuthorizationInvalid);
         }
 
-        self.validate_sign_permission(&unsigned)?;
+        self.validate_sign_permission(&unsigned).await?;
 
         let signer_pubkey = self.signing.public_key();
         if unsigned.pubkey != signer_pubkey {
@@ -1083,19 +1112,19 @@ mod tests {
         assert!(!handler.is_valid());
     }
 
-    #[test]
-    fn test_validate_sign_permission_no_permissions() {
+    #[tokio::test]
+    async fn test_validate_sign_permission_no_permissions() {
         let handler = create_test_handler(None, None);
         let unsigned = nostr_sdk::EventBuilder::text_note("test").build(handler.public_key());
-        assert!(handler.validate_sign_permission(&unsigned).is_ok());
+        assert!(handler.validate_sign_permission(&unsigned).await.is_ok());
     }
 
-    #[test]
-    fn test_validate_sign_permission_names_the_refusing_rule() {
+    #[tokio::test]
+    async fn test_validate_sign_permission_names_the_refusing_rule() {
         let handler =
             create_test_handler_with_permissions(None, None, vec![allowed_kinds_permission(&[0])]);
         let unsigned = nostr_sdk::EventBuilder::text_note("test").build(handler.public_key());
-        match handler.validate_sign_permission(&unsigned) {
+        match handler.validate_sign_permission(&unsigned).await {
             Err(HandlerError::SignDenied(reason)) => assert_eq!(reason, "kind 1 not allowed"),
             other => panic!("expected SignDenied, got {other:?}"),
         }

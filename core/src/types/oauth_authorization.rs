@@ -56,6 +56,8 @@ pub struct OAuthAuthorization {
     pub handle_expires_at: DateTime<chrono::Utc>,
     /// Authorization handle for silent re-authentication
     pub authorization_handle: Option<String>,
+    /// The organization the grant was made in, if any
+    pub org: Option<String>,
 }
 
 impl OAuthAuthorization {
@@ -74,7 +76,7 @@ impl OAuthAuthorization {
                     secret_hash, relays, policy_id, tenant_id, client_pubkey,
                     connected_client_pubkey, connected_at, created_at, updated_at,
                     revoked_at, expires_at, handle_expires_at, authorization_handle,
-                    is_first_party
+                    is_first_party, org
              FROM oauth_authorizations
              WHERE bunker_public_key = $1 AND tenant_id = $2
                AND revoked_at IS NULL
@@ -103,7 +105,7 @@ impl OAuthAuthorization {
                     secret_hash, relays, policy_id, tenant_id, client_pubkey,
                     connected_client_pubkey, connected_at, created_at, updated_at,
                     revoked_at, expires_at, handle_expires_at, authorization_handle,
-                    is_first_party
+                    is_first_party, org
              FROM oauth_authorizations
              WHERE bunker_public_key = $1",
         )
@@ -146,7 +148,7 @@ impl OAuthAuthorization {
             "SELECT id, user_pubkey, redirect_origin, client_id, bunker_public_key,
                     secret_hash, relays, policy_id, tenant_id, client_pubkey, connected_client_pubkey,
                     connected_at, created_at, updated_at, revoked_at, expires_at,
-                    handle_expires_at, authorization_handle, is_first_party
+                    handle_expires_at, authorization_handle, is_first_party, org
              FROM oauth_authorizations WHERE tenant_id = $1 AND id = $2",
         )
         .bind(tenant_id)

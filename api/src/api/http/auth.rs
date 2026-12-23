@@ -4282,10 +4282,17 @@ pub async fn validate_signing_permissions(
         return empty_permissions_answer();
     }
 
-    // Check that ALL permissions allow this event (defense-in-depth)
-    let allowed = custom_permissions.iter().all(|p| p.can_sign(event));
+    // Check that ALL permissions allow this event (defense-in-depth). A token that names no
+    // authorization has no grant scope, so permissions that need one refuse.
+    let grant = bunker_pubkey.map(|bunker_pubkey| keycast_core::grant_scope::GrantRef {
+        pool,
+        tenant_id,
+        bunker_pubkey,
+    });
+    let refusal =
+        keycast_core::grant_scope::sign_refusal(&custom_permissions, event, grant).await?;
 
-    if !allowed {
+    if refusal.is_some() {
         tracing::warn!(
             "Permission denied for user {} to sign event kind {} in tenant {}",
             user_pubkey,

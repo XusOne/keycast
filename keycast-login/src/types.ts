@@ -29,6 +29,8 @@ export interface TokenResponse {
   authorization_handle?: string;
   /** Refresh token for silent token renewal */
   refresh_token?: string;
+  /** Organization the grant was made in, when the server signs people in through one */
+  org?: string;
 }
 
 /**

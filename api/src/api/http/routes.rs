@@ -12,8 +12,9 @@ use tower::{timeout::error::Elapsed, ServiceBuilder};
 
 use crate::api::http::{
     admin, ap, atproto, atproto_oauth, auth, claim, email_marketing, expensive_work, headless,
-    metrics, nostr_rpc, oauth, oauth_device, og_diviner, oidc_login, policies, retention,
-    service_deletion, service_grant_revocation, service_provisioning, social_login, teams,
+    member_channels, metrics, nostr_rpc, oauth, oauth_device, og_diviner, oidc_login, policies,
+    retention, service_deletion, service_grant_revocation, service_provisioning, social_login,
+    teams,
 };
 use crate::email_delivery::EmailDeliveryService;
 use crate::state::KeycastState;
@@ -416,6 +417,17 @@ pub fn api_routes(
         ))
         .with_state(auth_state.clone());
 
+    // A full channel list does not fit the general JSON ceiling either.
+    let member_channels_route = Router::new()
+        .route(
+            "/admin/users/:pubkey/orgs/:org/channels",
+            put(member_channels::set_member_channels_service),
+        )
+        .layer(axum::extract::DefaultBodyLimit::max(
+            member_channels::BODY_LIMIT,
+        ))
+        .with_state(auth_state.clone());
+
     // Marketing consent sync: service-token routes for the consent sync worker. Read consent by
     // cursor, write back the suppression floor, and drain deletion / email-change rows.
     let email_marketing_routes = Router::new()
@@ -560,6 +572,7 @@ pub fn api_routes(
         .merge(headless_routes.layer(public_cors.clone())) // Public CORS - embedded flow for web + mobile (PKCE protects token exchange)
         .merge(admin_routes) // Admin routes for preloaded accounts (has auth_cors)
         .merge(service_admin_routes) // Service-token admin routes (no CORS, server-to-server)
+        .merge(member_channels_route) // Service-token route with its own body limit
         .merge(batch_lookup_route) // Service-token route with a documented 1,000-email contract
         .merge(email_marketing_routes) // Service-token routes for the consent sync worker
         .merge(oidc_routes) // Browser redirects to and from the configured OIDC issuer

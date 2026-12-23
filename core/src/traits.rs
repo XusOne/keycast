@@ -1,4 +1,5 @@
 use crate::custom_permissions::PermissionDisplay;
+use crate::grant_scope::GrantScope;
 use crate::types::permission::{Permission, PermissionError};
 use async_trait::async_trait;
 use nostr_sdk::{PublicKey, UnsignedEvent};
@@ -42,6 +43,19 @@ pub trait CustomPermission: Send + Sync {
     /// (`Operation denied by policy: <reason>`), so it names the rule, never the event's content.
     fn sign_denial(&self, _event: &UnsignedEvent) -> String {
         format!("{} refused the event", self.identifier())
+    }
+
+    /// Whether this permission needs the grant's [`GrantScope`] to decide about `event`.
+    fn needs_grant_scope(&self, _event: &UnsignedEvent) -> bool {
+        false
+    }
+
+    /// Why this permission refuses to sign `event` under a grant with this scope, or `None`
+    /// when it allows it. This is what the signing paths ask, through
+    /// [`crate::grant_scope::sign_refusal`]. A permission that uses the scope overrides it, and
+    /// its [`Self::can_sign`] must refuse whatever it cannot decide without one.
+    fn refusal_in(&self, event: &UnsignedEvent, _scope: &GrantScope) -> Option<String> {
+        (!self.can_sign(event)).then(|| self.sign_denial(event))
     }
 
     /// A function that returns true if allowed to sign a creator-binding payload.

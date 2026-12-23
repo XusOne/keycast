@@ -316,6 +316,7 @@ async fn test_token_response_includes_authorization_handle() {
         policy: None,
         authorization_handle: Some("a".repeat(64)),
         refresh_token: Some("b".repeat(64)),
+        org: None,
     };
 
     // Serialize to JSON and verify authorization_handle is present

@@ -15,7 +15,7 @@ use crate::api::http::admin::authorize_configured_service_token;
 use crate::api::http::routes::AuthState;
 
 const TOKEN_ENV: &str = "KEYCAST_GRANT_REVOCATION_SERVICE_TOKEN";
-const AUDIT_ACTOR: &str = "service:grant-revocation";
+pub(super) const AUDIT_ACTOR: &str = "service:grant-revocation";
 const AUDIT_ACTION: &str = "service_grant_revocation";
 const MAX_FIELD_BYTES: usize = 255;
 
@@ -30,6 +30,7 @@ pub struct RevokeGrantsRequest {
     pub reason: Option<String>,
     /// The organization the membership change concerns: only the grants made in it are revoked,
     /// and those with no recorded organization. Absent, every grant in the tenant is.
+    #[serde(default, deserialize_with = "present_org")]
     pub org: Option<String>,
 }
 
@@ -38,6 +39,7 @@ pub struct RevokeGrantsRequest {
 #[serde(deny_unknown_fields)]
 pub struct RevokeUserGrantsRequest {
     pub reason: Option<String>,
+    #[serde(default, deserialize_with = "present_org")]
     pub org: Option<String>,
 }
 
@@ -61,13 +63,21 @@ pub enum RevocationScope {
 
 /// Constant-time bearer check against the grant-revocation service credential. Like the
 /// deletion credential, it does not fall back to `KEYCAST_SERVICE_TOKEN`: the caller needs
-/// authority to revoke grants only.
-fn authorize(headers: &HeaderMap) -> Result<(), ApiError> {
+/// authority over grants only. It revokes them, and it sets the channels a grant may sign for
+/// (`member_channels`), which can widen what a person's grants sign.
+pub(super) fn authorize(headers: &HeaderMap) -> Result<(), ApiError> {
     authorize_configured_service_token(
         headers,
         TOKEN_ENV,
         "Grant revocation service credential not configured",
     )
+}
+
+/// A full public key, in the lowercase hex that accounts are stored under.
+pub(super) fn account_pubkey(value: &str) -> Result<String, ApiError> {
+    PublicKey::from_hex(value.trim())
+        .map(|pubkey| pubkey.to_hex())
+        .map_err(|_| ApiError::bad_request("pubkey must be a 64-character hex public key"))
 }
 
 /// Which account the request names.
@@ -89,9 +99,7 @@ fn target(req: &RevokeGrantsRequest) -> Result<Target, ApiError> {
         }
     };
     match (&req.pubkey, &req.provider, &req.subject) {
-        (Some(pubkey), None, None) => PublicKey::from_hex(pubkey.trim())
-            .map(|pk| Target::Pubkey(pk.to_hex()))
-            .map_err(|_| ApiError::bad_request("pubkey must be a 64-character hex public key")),
+        (Some(pubkey), None, None) => account_pubkey(pubkey).map(Target::Pubkey),
         (None, Some(provider), Some(subject)) => Ok(Target::Identity {
             provider: bounded(provider, "provider")?,
             subject: bounded(subject, "subject")?,
@@ -168,12 +176,22 @@ fn bounded_note(value: Option<&str>) -> Option<String> {
 /// The organization to narrow to. A present but empty or oversized one is refused, never
 /// dropped or cut: that would revoke other grants than the caller meant.
 fn revocation_org(value: Option<&str>) -> Result<Option<String>, ApiError> {
-    let Some(value) = value else { return Ok(None) };
+    value.map(bounded_org).transpose()
+}
+
+pub(super) fn bounded_org(value: &str) -> Result<String, ApiError> {
     let value = value.trim();
-    if value.is_empty() || value.len() > MAX_FIELD_BYTES {
+    if value.is_empty() || value.len() > MAX_FIELD_BYTES || value.contains('\0') {
         return Err(ApiError::bad_request("org must be 1 to 255 bytes"));
     }
-    Ok(Some(value.to_string()))
+    Ok(value.to_string())
+}
+
+/// A present `org` must be a string: `null` is refused, not read as "every organization".
+fn present_org<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    String::deserialize(deserializer).map(Some)
 }
 
 async fn revoke(
@@ -373,6 +391,11 @@ mod tests {
         let full = parse_user_body(br#"{"org":"org-1","reason":"member_removed"}"#).unwrap();
         assert_eq!(full.org.as_deref(), Some("org-1"));
         assert!(parse_user_body(br#"{"pubkey":"x"}"#).is_err());
+        assert!(parse_user_body(br#"{"org":null}"#).is_err());
+        assert!(
+            serde_json::from_str::<RevokeGrantsRequest>(r#"{"pubkey":"x","org":null}"#).is_err()
+        );
+        assert!(serde_json::from_str::<RevokeGrantsRequest>(r#"{"pubkey":"x"}"#).is_ok());
         assert!(parse_user_body(b"not json").is_err());
     }
 

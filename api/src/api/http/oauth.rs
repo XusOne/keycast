@@ -404,6 +404,10 @@ pub struct TokenResponse {
     pub authorization_handle: Option<String>, // For silent re-authentication (consent-skip)
     #[serde(skip_serializing_if = "Option::is_none")]
     pub refresh_token: Option<String>, // RFC 6749 - for silent token renewal
+    /// Keycast extension: the organization the grant was made in, which is the sign-in session's.
+    /// An app opened for another organization sees it here and asks for a fresh sign-in.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub org: Option<String>,
 }
 
 #[derive(Debug)]
@@ -3129,6 +3133,7 @@ async fn handle_refresh_token_grant_inner(
         policy: policy_info,
         authorization_handle: oauth_auth.authorization_handle,
         refresh_token: Some(new_refresh_token),
+        org: oauth_auth.org,
     })
     .into_response())
 }
@@ -3760,6 +3765,7 @@ async fn create_oauth_authorization_and_token(
         policy: policy_info,
         authorization_handle: Some(authorization_handle),
         refresh_token: Some(refresh_token),
+        org: org.map(str::to_string),
     })
     .into_response())
 }
