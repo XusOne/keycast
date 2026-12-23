@@ -12,6 +12,7 @@ pub mod expensive_work;
 pub mod groups;
 pub mod headless;
 pub mod html_safety;
+pub mod member_channels;
 pub mod metrics;
 pub mod nostr_rpc;
 pub mod oauth;

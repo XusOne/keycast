@@ -10,6 +10,7 @@ use keycast_core::authorization_channel::{AuthorizationCommand, AuthorizationRec
 use keycast_core::bcrypt_admission::{BcryptAdmission, BcryptAdmissionError};
 use keycast_core::encryption::KeyManager;
 use keycast_core::env_config::configured_positive_usize;
+use keycast_core::grant_scope::{sign_refusal, GrantRef};
 use keycast_core::metrics::{SignatureOutcome, METRICS};
 use keycast_core::signature_audit::Transport;
 use keycast_core::signing_handler::SigningHandler;
@@ -773,20 +774,28 @@ impl Nip46Handler {
         }
 
         // Convert and validate - ALL permissions must pass (AND logic)
-        for permission in &permissions {
-            let custom_permission = permission.to_custom_permission().map_err(|e| {
-                SignerError::invalid_permission(format!(
-                    "Failed to convert permission '{}': {}",
-                    permission.identifier, e
-                ))
-            })?;
-
-            if !custom_permission.can_sign(unsigned_event) {
-                return Err(SignerError::permission_denied(format!(
-                    "Blocked by '{}' policy",
-                    custom_permission.identifier()
-                )));
-            }
+        let permissions = permissions
+            .iter()
+            .map(|permission| {
+                permission.to_custom_permission().map_err(|e| {
+                    SignerError::invalid_permission(format!(
+                        "Failed to convert permission '{}': {}",
+                        permission.identifier, e
+                    ))
+                })
+            })
+            .collect::<SignerResult<Vec<_>>>()?;
+        let bunker_pubkey = self.bunker_keys.public_key().to_hex();
+        let grant = self.is_oauth.then_some(GrantRef {
+            pool: &self.pool,
+            tenant_id: self.tenant_id,
+            bunker_pubkey: &bunker_pubkey,
+        });
+        if let Some(refusal) = sign_refusal(&permissions, unsigned_event, grant).await? {
+            return Err(SignerError::permission_denied(format!(
+                "Blocked by '{}' policy",
+                refusal.permission
+            )));
         }
 
         Ok(())

@@ -2,18 +2,22 @@
 // ABOUTME: e.g. relay AUTH (kind 22242) only for listed relay URLs, chat events only in listed groups
 
 use crate::{
-    custom_permissions::PermissionDisplay,
+    custom_permissions::{tag_values, PermissionDisplay},
+    grant_scope::GrantScope,
     traits::CustomPermission,
     types::permission::{Permission, PermissionError},
 };
 use async_trait::async_trait;
 use nostr_sdk::{PublicKey, UnsignedEvent};
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 
 /// Most rules one permission may carry, and most values one rule may allow.
 const MAX_RULES: usize = 32;
 const MAX_VALUES: usize = 256;
 const MAX_VALUE_BYTES: usize = 512;
+/// Most organizations one rule may name.
+const MAX_ORGS: usize = 256;
 
 /// One rule: on events of `kinds`, every `tag` value must be one of `allowed`.
 #[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
@@ -25,7 +29,12 @@ pub struct TagRule {
     pub tag: String,
     /// The values allowed for the tag. Relay URLs are compared normalized (see
     /// [`normalize_value`]).
+    #[serde(default)]
     pub allowed: Vec<String>,
+    /// More values, by the organization the grant was made in. A grant of another organization,
+    /// or of none, gets only `allowed`, so one policy can serve several organizations.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub allowed_by_org: BTreeMap<String, Vec<String>>,
     /// Refuse an event of these kinds that does not carry the tag at all. Default `true`:
     /// a missing tag is not a way around the rule.
     #[serde(default = "default_required")]
@@ -61,12 +70,25 @@ impl TagConstraintsConfig {
             if rule.tag.is_empty() || rule.tag.len() > 64 {
                 return invalid("a tag_constraints rule needs a tag name of 1 to 64 bytes");
             }
-            if rule.allowed.is_empty() || rule.allowed.len() > MAX_VALUES {
+            if rule.allowed.is_empty() && rule.allowed_by_org.is_empty() {
+                return invalid("a tag_constraints rule needs allowed values");
+            }
+            if rule.allowed_by_org.len() > MAX_ORGS
+                || rule
+                    .allowed_by_org
+                    .iter()
+                    .any(|(org, values)| org.trim().is_empty() || values.is_empty())
+            {
+                return invalid(
+                    "allowed_by_org names 1 to 256 organizations, each with allowed values",
+                );
+            }
+            let lists = || std::iter::once(&rule.allowed).chain(rule.allowed_by_org.values());
+            if lists().any(|values| values.len() > MAX_VALUES) {
                 return invalid("a tag_constraints rule needs 1 to 256 allowed values");
             }
-            if rule
-                .allowed
-                .iter()
+            if lists()
+                .flatten()
                 .any(|value| normalize_value(value).is_empty() || value.len() > MAX_VALUE_BYTES)
             {
                 return invalid("an allowed tag value must be 1 to 512 bytes, not only spaces");
@@ -100,38 +122,28 @@ pub fn normalize_value(value: &str) -> String {
 }
 
 impl TagConstraints {
-    fn event_allowed(&self, event: &UnsignedEvent) -> bool {
-        self.refusing_rule(event).is_none()
-    }
-
     /// The first rule for the event's kind that the event breaks, if any.
-    fn refusing_rule(&self, event: &UnsignedEvent) -> Option<&TagRule> {
+    fn refusing_rule(&self, event: &UnsignedEvent, org: Option<&str>) -> Option<&TagRule> {
         let kind: u16 = event.kind.into();
         self.rules
             .iter()
             .filter(|rule| rule.kinds.contains(&kind))
-            .find(|rule| !rule_allows(rule, event))
+            .find(|rule| !rule_allows(rule, event, org))
     }
 }
 
 /// Whether the event's values of the rule's tag are all listed (and present, if required).
-fn rule_allows(rule: &TagRule, event: &UnsignedEvent) -> bool {
-    let values: Vec<String> = event
-        .tags
-        .iter()
-        .filter_map(|tag| {
-            let parts = tag.as_slice();
-            (parts.first().map(String::as_str) == Some(rule.tag.as_str()))
-                .then(|| parts.get(1).map(|v| normalize_value(v)).unwrap_or_default())
-        })
-        .collect();
+fn rule_allows(rule: &TagRule, event: &UnsignedEvent, org: Option<&str>) -> bool {
+    let values = tag_values(event, &rule.tag);
     if values.is_empty() {
         return !rule.required;
     }
+    let org_values = org.and_then(|org| rule.allowed_by_org.get(org));
     values.iter().all(|value| {
         rule.allowed
             .iter()
-            .any(|allowed| normalize_value(allowed) == *value)
+            .chain(org_values.into_iter().flatten())
+            .any(|allowed| normalize_value(allowed) == normalize_value(value))
     })
 }
 
@@ -153,11 +165,23 @@ impl CustomPermission for TagConstraints {
     }
 
     fn can_sign(&self, event: &UnsignedEvent) -> bool {
-        self.event_allowed(event)
+        self.refusing_rule(event, None).is_none()
+    }
+
+    fn needs_grant_scope(&self, event: &UnsignedEvent) -> bool {
+        let kind = event.kind.as_u16();
+        self.rules
+            .iter()
+            .any(|rule| rule.kinds.contains(&kind) && !rule.allowed_by_org.is_empty())
+    }
+
+    fn refusal_in(&self, event: &UnsignedEvent, scope: &GrantScope) -> Option<String> {
+        self.refusing_rule(event, scope.org.as_deref())
+            .map(|rule| format!("tag {} value not allowed", rule.tag))
     }
 
     fn sign_denial(&self, event: &UnsignedEvent) -> String {
-        match self.refusing_rule(event) {
+        match self.refusing_rule(event, None) {
             Some(rule) => format!("tag {} value not allowed", rule.tag),
             None => "tag_constraints refused the event".to_string(),
         }
@@ -189,18 +213,22 @@ impl CustomPermission for TagConstraints {
     fn display(&self) -> PermissionDisplay {
         let mut parts = Vec::new();
         for rule in &self.rules {
+            let mut places = rule.allowed.clone();
+            if !rule.allowed_by_org.is_empty() {
+                places.push("your organization's own".to_string());
+            }
+            let places = places.join(", ");
             if rule.tag == "relay" && rule.kinds == [22242] {
-                parts.push(format!("Sign in only to {}", rule.allowed.join(", ")));
+                parts.push(format!("Sign in only to {places}"));
             } else {
                 parts.push(format!(
-                    "Kinds {} only with {} = {}",
+                    "Kinds {} only with {} = {places}",
                     rule.kinds
                         .iter()
                         .map(u16::to_string)
                         .collect::<Vec<_>>()
                         .join(", "),
-                    rule.tag,
-                    rule.allowed.join(", ")
+                    rule.tag
                 ));
             }
         }
@@ -347,12 +375,50 @@ mod tests {
             serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed": [""] }] }),
             serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed": ["   "] }] }),
             serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed": ["wss://a"], "extra": 1 }] }),
+            serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay" }] }),
+            serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed_by_org": { "org-1": [] } }] }),
+            serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed_by_org": { " ": ["wss://a"] } }] }),
+            serde_json::json!({ "rules": [{ "kinds": [22242], "tag": "relay", "allowed_by_org": { "org-1": [""] } }] }),
         ] {
             assert!(
                 TagConstraints::from_permission(&permission(config.clone())).is_err(),
                 "{config}"
             );
         }
+    }
+
+    #[test]
+    fn an_organizations_values_serve_its_own_grants_only() {
+        let permission = TagConstraints::from_permission(&permission(serde_json::json!({
+            "rules": [{
+                "kinds": [22242], "tag": "relay", "allowed": ["https://id.example.org"],
+                "allowed_by_org": {
+                    "org-1": ["wss://one.example.org"], "org-2": ["wss://two.example.org"]
+                }
+            }]
+        })))
+        .unwrap();
+        let signs = |org: Option<&str>, relay| {
+            let scope = GrantScope {
+                org: org.map(str::to_string),
+                ..Default::default()
+            };
+            let event = event(22242, vec![vec!["relay", relay]]);
+            assert!(permission.needs_grant_scope(&event));
+            permission.refusal_in(&event, &scope).is_none()
+        };
+        assert!(signs(Some("org-1"), "wss://one.example.org/"));
+        assert!(!signs(Some("org-1"), "wss://two.example.org"));
+        assert!(signs(Some("org-2"), "wss://two.example.org"));
+        for org in [None, Some("org-1"), Some("org-3")] {
+            assert!(signs(org, "https://id.example.org"), "{org:?}");
+        }
+        for org in [None, Some("org-3")] {
+            assert!(!signs(org, "wss://one.example.org"), "{org:?}");
+        }
+        // A caller that loads no scope, and the consent screen, name no other organization.
+        assert!(!permission.can_sign(&event(22242, vec![vec!["relay", "wss://one.example.org"]])));
+        assert!(!permission.display().description.contains("one.example.org"));
     }
 
     #[test]

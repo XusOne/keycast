@@ -39,7 +39,9 @@ Policies restrict what team members can do with shared keys:
 | `allowed_kinds` | Restrict which event kinds can be signed (e.g., only kind 1 notes) |
 | `content_filter` | Filter events by content regex patterns |
 | `encrypt_to_self` | Restrict encryption/decryption to user's own pubkey |
-| `tag_constraints` | On events of given kinds, allow only listed values of a tag. E.g. `{"rules":[{"kinds":[22242],"tag":"relay","allowed":["wss://relay.example.org"]}]}` signs relay AUTH only for that relay. A missing tag is refused unless the rule sets `"required": false`; relay URLs compare with scheme and host lowercased and trailing slashes removed |
+| `tag_constraints` | On events of given kinds, allow only listed values of a tag. E.g. `{"rules":[{"kinds":[22242],"tag":"relay","allowed":["wss://relay.example.org"]}]}` signs relay AUTH only for that relay. A missing tag is refused unless the rule sets `"required": false`; relay URLs compare with scheme and host lowercased and trailing slashes removed. `allowed_by_org` adds values for one organization's OAuth grants, e.g. `{"<org id>":["wss://relay.example.org"]}` |
+| `member_channels` | On events of the given `kinds`, require an `h` tag, and allow only channels on the person's list in the grant's organization. For OAuth grants; anywhere else it allows no channel. See [INBOX_POLICY.md](INBOX_POLICY.md) |
+| `read_state` | Allow kind 30078 only as a client's read state |
 
 Policies are composable—assign multiple policies to an authorization for fine-grained control.
 

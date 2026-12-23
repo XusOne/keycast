@@ -38,7 +38,7 @@ A grant records the organization its person was signed in to, when the deploymen
 and its grants with no recorded organization (made before grants recorded one, or outside an
 organization sign-in): they may belong to it, so they are never left working. Grants made in
 other organizations stay. Without `org`, every active grant of the account in the tenant is
-revoked. An empty `org`, or one over 255 bytes, is a `400`, never a wider revocation.
+revoked. An empty or `null` `org`, or one over 255 bytes, is refused, never a wider revocation.
 
 ## Authentication
 

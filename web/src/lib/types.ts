@@ -86,14 +86,23 @@ export const AVAILABLE_PERMISSIONS = [
     "challenge_actions",
     "content_filter",
     "encrypt_to_self",
+    "member_channels",
+    "read_state",
     "tag_constraints",
 ];
 
 // Keep enforcement types registered while management creation is held for rollout.
-// tag_constraints has no editor in the team policy form yet: held back from creation there,
-// enforced wherever a policy names it.
+// tag_constraints and read_state have no editor in the team policy form yet, and member_channels
+// needs the organization only an OAuth grant has: held back from creation there, enforced
+// wherever a policy names them.
+const HELD_FROM_TEAM_POLICIES = [
+    "challenge_actions",
+    "member_channels",
+    "read_state",
+    "tag_constraints",
+];
 export const TEAM_POLICY_PERMISSIONS = AVAILABLE_PERMISSIONS.filter(
-    (identifier) => identifier !== "challenge_actions" && identifier !== "tag_constraints",
+    (identifier) => !HELD_FROM_TEAM_POLICIES.includes(identifier),
 );
 
 export type JsonValue =
@@ -114,9 +123,14 @@ export type TagConstraintsConfig = {
     rules: {
         kinds: number[];
         tag: string;
-        allowed: string[];
+        allowed?: string[];
+        allowed_by_org?: Record<string, string[]>;
         required?: boolean;
     }[];
+};
+
+export type MemberChannelsConfig = {
+    kinds: number[];
 };
 
 export type ContentFilterConfig = {

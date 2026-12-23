@@ -9,6 +9,7 @@ mod authorization;
 mod claim_token;
 mod email_marketing;
 mod error;
+mod member_channels;
 mod oauth_authorization;
 mod oauth_code;
 pub mod oauth_device;
@@ -35,6 +36,7 @@ pub use authorization::AuthorizationRepository;
 pub use claim_token::{ClaimTokenRepository, PendingClaimSendState, StagePendingOutcome};
 pub use email_marketing::EmailMarketingConsent;
 pub use error::RepositoryError;
+pub use member_channels::{ChannelsReplacement, MemberChannelsRepository};
 pub use oauth_authorization::{
     CreateOAuthAuthorizationParams, OAuthAuthorizationRepository, RememberedAuthorization,
     RevokedAuthorization,

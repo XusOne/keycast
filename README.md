@@ -298,6 +298,8 @@ Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` send
 |----------|---------|-------------|
 | `REQUIRE_AUTHORIZATION_POLICY` | *(off)* | `on`: a grant with no policy, or with a policy that has no permissions, allows nothing: signing, creator-binding signing, encryption and decryption are refused on HTTP RPC (`/api/nostr`), NIP-46 and `POST /api/user/sign`. Such grants are no longer created: `POST /api/user/bunker/create` without a `policy_slug` naming an existing policy is refused (400), and `POST /api/oauth/connect` (nostr-login, whose grants carry no policy) is refused. The preloaded-account direct-access handler on `/api/nostr` has no permissions, so it refuses everything too. Grants made before the switch keep their policy, or allow nothing if they have none. Off keeps the historical default: no policy allows all |
 
+A ready-made policy for chat clients, limited to each person's channels in the grant's organization, is in [`docs/INBOX_POLICY.md`](./docs/INBOX_POLICY.md).
+
 ### OAuth clients and policies
 
 | Variable | Default | Description |
