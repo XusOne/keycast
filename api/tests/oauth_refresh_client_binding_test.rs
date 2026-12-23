@@ -421,6 +421,7 @@ async fn challenge_authorization_code_exchange_rejects_invalid_permission_displa
                 previous_auth_id: None,
                 state: None,
                 is_headless: false,
+                org: None,
             })
             .await
             .unwrap();

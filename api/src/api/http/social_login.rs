@@ -647,6 +647,7 @@ pub async fn web_social_login(
         tenant_id,
         resolution.pubkey(),
         &redirect_origin,
+        None,
     )
     .await
     {
@@ -1285,6 +1286,7 @@ pub(crate) async fn session_cookie(
     tenant_id: i64,
     pubkey: &str,
     redirect_origin: &str,
+    org: Option<&str>,
 ) -> Result<String, (&'static str, SocialLoginHttpError)> {
     let pool = &auth_state.state.db;
     let repository_failure = |detail: &'static str, error: RepositoryError| match error {
@@ -1339,7 +1341,7 @@ pub(crate) async fn session_cookie(
 
     let status = (!account.status.is_active()).then_some(&account.status);
     let email = account.email.unwrap_or_default();
-    let token = generate_ucan_token(&keys, tenant_id, &email, redirect_origin, None, status)
+    let token = generate_ucan_token(&keys, tenant_id, &email, redirect_origin, None, status, org)
         .await
         .map_err(|error| {
             (
@@ -1551,6 +1553,7 @@ async fn issue_authorization_code(
             previous_auth_id: None,
             state: req.state.as_deref(),
             is_headless: true,
+            org: None,
         })
         .await
         .map_err(|error| format!("Failed to store authorization code: {error}"))?;

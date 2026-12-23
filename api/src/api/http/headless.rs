@@ -676,6 +676,7 @@ pub async fn headless_login(
             previous_auth_id: None,
             state: req.state.as_deref(),
             is_headless: true,
+            org: None,
         })
         .await?;
 
@@ -805,6 +806,7 @@ pub async fn headless_authorize(
             previous_auth_id: None,
             state: req.state.as_deref(),
             is_headless: true,
+            org: None,
         })
         .await?;
 

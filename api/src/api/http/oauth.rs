@@ -179,6 +179,7 @@ async fn store_oauth_code(
     previous_auth_id: Option<i32>,
     state: Option<&str>,
     is_headless: bool,
+    org: Option<&str>,
 ) -> Result<(), OAuthError> {
     let repo = OAuthCodeRepository::new(pool.clone());
     repo.store(StoreOAuthCodeParams {
@@ -194,6 +195,7 @@ async fn store_oauth_code(
         previous_auth_id,
         state,
         is_headless,
+        org,
     })
     .await?;
     Ok(())
@@ -789,14 +791,9 @@ pub async fn authorize_get(
     }
 
     // Check if user is authenticated via cookie and extract pubkey
-    let user_pubkey = if let Some(token) = super::auth::extract_ucan_from_cookie(&headers) {
-        crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", token), tenant_id)
-            .await
-            .ok()
-            .map(|(pubkey, _redirect_origin, _bunker_pubkey, _ucan)| pubkey)
-    } else {
-        None
-    };
+    let session = super::auth::session_from_cookie(&headers, tenant_id).await;
+    let session_org = session.as_ref().and_then(|session| session.org.clone());
+    let user_pubkey = session.map(|session| session.pubkey);
 
     // Handle prompt=login: force fresh login by clearing cookie
     let force_login = params.prompt.as_deref() == Some("login");
@@ -851,10 +848,13 @@ pub async fn authorize_get(
         _ => None,
     };
     // The scope to store on the code when this remembered authorization covers
-    // the request: exactly the one that was checked.
+    // the request: exactly the one that was checked. A grant made in another organization
+    // does not cover it: the new grant belongs to the organization of this session.
     let approved_scope = |remembered: &RememberedAuthorization| {
         requested_policy
-            .filter(|(_, policy_id)| remembered.policy_id == Some(*policy_id))
+            .filter(|(_, policy_id)| {
+                remembered.policy_id == Some(*policy_id) && remembered.org == session_org
+            })
             .map(|(scope, _)| scope)
     };
 
@@ -914,6 +914,7 @@ pub async fn authorize_get(
                     Some(remembered.id),
                     params.state.as_deref(),
                     remembered.is_first_party,
+                    session_org.as_deref(),
                 )
                 .await?;
 
@@ -984,6 +985,7 @@ pub async fn authorize_get(
                 None,
                 params.state.as_deref(),
                 is_first_party,
+                session_org.as_deref(),
             )
             .await?;
 
@@ -2588,15 +2590,12 @@ pub async fn authorize_post(
     let tenant_id = tenant.0.id;
 
     // Extract user public key from UCAN cookie (async)
-    let user_pubkey = if let Some(token) = super::auth::extract_ucan_from_cookie(&headers) {
-        crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", token), tenant_id)
-            .await
-            .ok()
-            .map(|(pubkey, _, _, _)| pubkey)
-    } else {
-        None
-    }
-    .ok_or(OAuthError::Unauthorized)?;
+    let super::auth::Session {
+        pubkey: user_pubkey,
+        org,
+    } = super::auth::session_from_cookie(&headers, tenant_id)
+        .await
+        .ok_or(OAuthError::Unauthorized)?;
 
     // The approval names its client, redirect and policy itself: check them as the GET did.
     ensure_registered_client(
@@ -2634,6 +2633,7 @@ pub async fn authorize_post(
         None,
         req.state.as_deref(),
         false,
+        org.as_deref(),
     )
     .await?;
 
@@ -3177,6 +3177,7 @@ async fn handle_authorization_code_grant(
     let pending_encrypted_secret = auth_code.pending_encrypted_secret;
     let previous_auth_id = auth_code.previous_auth_id;
     let is_headless = auth_code.is_headless;
+    let org = auth_code.org;
 
     // RFC 6749 §4.1.3 requires the token endpoint to ensure the authorization
     // code was issued to the client_id in the request. RFC 6749 §5.2 specifies
@@ -3376,6 +3377,7 @@ async fn handle_authorization_code_grant(
             nsec_from_verifier,
             previous_auth_id,
             is_headless,
+            org: org.as_deref(),
             exchange_code: pending_email.is_none().then_some(code.as_str()),
             exchange_code_data: pending_email.is_none().then_some(&auth_code_for_redeem),
         },
@@ -3443,6 +3445,8 @@ struct CreateAuthorizationParams<'a> {
     previous_auth_id: Option<i32>,
     /// Whether this code was issued via headless flow (for first_party UCAN fact)
     is_headless: bool,
+    /// The organization the code was issued in, recorded on the grant.
+    org: Option<&'a str>,
     exchange_code: Option<&'a str>,
     exchange_code_data: Option<&'a OAuthCodeData>,
 }
@@ -3464,6 +3468,7 @@ async fn create_oauth_authorization_and_token(
         nsec_from_verifier,
         previous_auth_id,
         is_headless,
+        org,
         exchange_code,
         exchange_code_data,
     } = params;
@@ -3652,6 +3657,7 @@ async fn create_oauth_authorization_and_token(
         client_pubkey: None,
         authorization_handle: Some(authorization_handle.clone()),
         handle_expires_at,
+        org: org.map(str::to_string),
     };
     let auth_id = match (exchange_code, exchange_code_data) {
         (Some(code), Some(auth_code)) => oauth_auth_repo
@@ -4057,6 +4063,7 @@ pub async fn oauth_login(
         &redirect_origin,
         None,
         status_ref,
+        None,
     )
     .await
     .map_err(|e| OAuthError::InvalidRequest(format!("UCAN generation failed: {:?}", e)))?;
@@ -4948,6 +4955,7 @@ pub async fn connect_post(
             client_pubkey: Some(client_pubkey),
             authorization_handle: Some(authorization_handle.clone()),
             handle_expires_at,
+            org: None,
         })
         .await?;
 

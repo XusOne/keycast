@@ -21,8 +21,8 @@ or, naming the account by a linked sign-in identity (`user_identities`):
 {"provider": "<provider name>", "subject": "<provider subject>", "reason": "member_suspended"}
 ```
 
-Exactly one of `pubkey`, or `provider` with `subject`. `reason` and `org` are optional, at
-most 64 characters each, and go to the audit row only.
+Exactly one of `pubkey`, or `provider` with `subject`. `reason` is optional, goes to the audit
+row only and is cut at 64 characters. `org` is optional and narrows the call (below).
 
 The same, naming the account in the path (body optional):
 
@@ -31,9 +31,14 @@ POST /api/admin/users/<64-character hex>/grants/revoke
 {"org": "<the identity provider's organization id>", "reason": "member_removed"}
 ```
 
-Grants do not record an organization, so `org` does not narrow what is revoked: every active
-grant of the account in the request's tenant is revoked. A deployment whose tenant serves one
-organization gets exactly that organization's grants.
+## One organization's grants
+
+A grant records the organization its person was signed in to, when the deployment sets
+`OIDC_ORG_CLAIM`. With `org`, the call revokes the account's grants made in that organization,
+and its grants with no recorded organization (made before grants recorded one, or outside an
+organization sign-in): they may belong to it, so they are never left working. Grants made in
+other organizations stay. Without `org`, every active grant of the account in the tenant is
+revoked. An empty `org`, or one over 255 bytes, is a `400`, never a wider revocation.
 
 ## Authentication
 
@@ -45,7 +50,7 @@ refused.
 
 In one transaction, in the request's tenant:
 
-- every active `oauth_authorizations` row of the account gets `revoked_at`;
+- every active `oauth_authorizations` row the call covers gets `revoked_at`;
 - their unconsumed refresh tokens are consumed.
 
 Then each revoked bunker key is sent to the local signer as a `Remove`, which marks its cached
@@ -66,6 +71,7 @@ row records the actor (`service:grant-revocation`), the account, the count and t
 
 ## Response
 
-`200 {"pubkey": "<hex>", "revoked": <n>}`. Calling again revokes nothing and answers
-`revoked: 0`. An identity linked to no account answers `{"pubkey": null, "revoked": 0}`.
+`200 {"pubkey": "<hex>", "revoked": <n>, "scope": "org" | "tenant"}`. `scope` is `org` when the
+call named one, so a caller can tell this server from one that ignores `org`. Calling again revokes nothing and answers
+`revoked: 0`. An identity linked to no account answers `{"pubkey": null, "revoked": 0, "scope": …}`.
 `400` for a malformed body, `401` for a missing or wrong bearer.

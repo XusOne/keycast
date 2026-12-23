@@ -183,6 +183,7 @@ async fn oauth_token_exchanges_plain_existing_user_code() {
             previous_auth_id: None,
             state: None,
             is_headless: false,
+            org: Some("org-a"),
         })
         .await
         .unwrap();
@@ -230,6 +231,12 @@ async fn oauth_token_exchanges_plain_existing_user_code() {
     };
     let replay_status = replay.status();
     let replay_body = response_json(replay).await;
+    let grant_orgs: Vec<Option<String>> =
+        sqlx::query_scalar("SELECT org FROM oauth_authorizations WHERE user_pubkey = $1")
+            .bind(&user_pubkey)
+            .fetch_all(&pool)
+            .await
+            .unwrap();
 
     cleanup_user(&pool, &user_pubkey, &code).await;
 
@@ -238,6 +245,8 @@ async fn oauth_token_exchanges_plain_existing_user_code() {
     assert!(body["bunker_url"].is_string(), "token response: {body}");
     assert_eq!(replay_status, StatusCode::BAD_REQUEST);
     assert_eq!(replay_body["error"], "invalid_grant");
+    // The grant belongs to the organization its code was issued in.
+    assert_eq!(grant_orgs, vec![Some("org-a".to_string())]);
 }
 
 #[tokio::test]
@@ -309,6 +318,7 @@ async fn oauth_token_issuance_failure_leaves_pending_registration_rearmable() {
                 previous_auth_id: None,
                 state: None,
                 is_headless: true,
+                org: None,
             },
             &pending,
         )

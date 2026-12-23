@@ -242,7 +242,15 @@ pub async fn oidc_callback(
     let origin = reqwest::Url::parse(&provider.settings().redirect_uri)
         .map(|url| url.origin().ascii_serialization())
         .unwrap_or_default();
-    let session = match session_cookie(&auth_state, tenant_id, &pubkey, &origin).await {
+    let session = match session_cookie(
+        &auth_state,
+        tenant_id,
+        &pubkey,
+        &origin,
+        identity.org.as_deref(),
+    )
+    .await
+    {
         Ok(cookie) => cookie,
         Err((detail, error)) => {
             let status = match error {
