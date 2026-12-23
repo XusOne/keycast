@@ -326,6 +326,12 @@ async fn an_observation_blocked_by_rotation_does_not_write_the_orphan() {
 
     let mut observation_is_blocked = false;
     for _ in 0..100 {
+        // A transaction keeps the first `pg_stat_activity` it reads, which may predate the
+        // observation's connection.
+        sqlx::query("SELECT pg_stat_clear_snapshot()")
+            .execute(&mut *rotation)
+            .await
+            .unwrap();
         observation_is_blocked = sqlx::query_scalar(
             "SELECT EXISTS (
                  SELECT 1 FROM pg_stat_activity
