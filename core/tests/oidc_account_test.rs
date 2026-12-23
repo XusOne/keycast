@@ -12,6 +12,7 @@ fn identity(subject: &str, org: &str) -> OidcIdentity {
     OidcIdentity {
         subject: subject.to_string(),
         claims: serde_json::json!({ "org": org }),
+        org: Some(org.to_string()),
     }
 }
 

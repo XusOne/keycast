@@ -125,6 +125,7 @@ impl Harness {
                 client_pubkey: None,
                 authorization_handle: None,
                 handle_expires_at: Utc::now() + Duration::days(30),
+                org: None,
             })
             .await
             .expect("create app authorization");

@@ -179,6 +179,7 @@ async fn seed_authorization(pool: &PgPool, is_first_party: bool) -> SeededAuthor
             client_pubkey: None,
             authorization_handle: Some(Uuid::new_v4().to_string()),
             handle_expires_at: Utc::now() + Duration::days(30),
+            org: None,
         })
         .await
         .expect("Failed to create OAuth authorization");
@@ -256,6 +257,7 @@ async fn seed_reauth_authorization(pool: &PgPool) -> SeededReauthAuthorization {
             client_pubkey: None,
             authorization_handle: Some(authorization_handle.clone()),
             handle_expires_at: Utc::now() + Duration::days(30),
+            org: None,
         })
         .await
         .expect("Failed to create OAuth authorization");

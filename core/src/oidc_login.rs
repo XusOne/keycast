@@ -182,6 +182,12 @@ impl OidcSettings {
                 return Err(OidcClaimsError::OrgNotAllowed);
             }
         }
+        let org = self
+            .org_claim
+            .as_ref()
+            .and_then(|name| claims.get(name))
+            .and_then(Value::as_str)
+            .map(str::to_string);
         let mut recorded = Map::new();
         for name in &self.recorded_claims {
             if let Some(value) = claims.get(name) {
@@ -193,6 +199,7 @@ impl OidcSettings {
         Ok(OidcIdentity {
             subject,
             claims: Value::Object(recorded),
+            org,
         })
     }
 }
@@ -203,6 +210,8 @@ pub struct OidcIdentity {
     pub subject: String,
     /// The recorded claims, as a JSON object.
     pub claims: Value,
+    /// The accepted organization named by `OIDC_ORG_CLAIM`; `None` when that is not set.
+    pub org: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -353,9 +362,10 @@ mod tests {
         .unwrap()
         .unwrap();
         let claims = |v: Value| v.as_object().unwrap().clone();
-        assert!(s
+        let identity = s
             .identity_from_claims(&claims(serde_json::json!({ "sub": "u", "org": "org-2" })))
-            .is_ok());
+            .unwrap();
+        assert_eq!(identity.org.as_deref(), Some("org-2"));
         for bad in [
             serde_json::json!({ "sub": "u", "org": "org-3" }),
             serde_json::json!({ "sub": "u" }),
@@ -385,6 +395,8 @@ mod tests {
             .unwrap();
         assert_eq!(identity.subject, "member-1");
         assert_eq!(identity.claims, serde_json::json!({ "org": "org-1" }));
+        // Without OIDC_ORG_CLAIM the deployment has no organizations.
+        assert_eq!(identity.org, None);
 
         assert_eq!(
             s.identity_from_claims(&claims(

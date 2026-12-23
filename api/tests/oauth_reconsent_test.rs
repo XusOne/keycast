@@ -11,7 +11,9 @@ use axum::Extension;
 use chrono::{Duration, Utc};
 use http_body_util::BodyExt;
 use keycast_api::api::http::auth::generate_server_signed_ucan;
-use keycast_api::api::http::oauth::{authorize_get, AuthorizeRequest};
+use keycast_api::api::http::oauth::{
+    authorize_get, authorize_post, ApproveRequest, AuthorizeRequest,
+};
 use keycast_api::social_identity::SocialLoginProviders;
 use keycast_core::repositories::{CreateOAuthAuthorizationParams, OAuthAuthorizationRepository};
 use nostr_sdk::Keys;
@@ -58,6 +60,15 @@ async fn policy_id(pool: &PgPool, slug: &str) -> i32 {
 }
 
 async fn add_authorization(pool: &PgPool, pubkey: &str, policy: Option<&str>) -> (i32, String) {
+    add_authorization_in(pool, pubkey, policy, None).await
+}
+
+async fn add_authorization_in(
+    pool: &PgPool,
+    pubkey: &str,
+    policy: Option<&str>,
+    org: Option<&str>,
+) -> (i32, String) {
     let policy_id = match policy {
         Some(slug) => Some(policy_id(pool, slug).await),
         None => None,
@@ -77,6 +88,7 @@ async fn add_authorization(pool: &PgPool, pubkey: &str, policy: Option<&str>) ->
             client_pubkey: None,
             authorization_handle: Some(handle.clone()),
             handle_expires_at: Utc::now() + Duration::days(30),
+            org: org.map(str::to_string),
         })
         .await
         .expect("authorization created");
@@ -540,4 +552,114 @@ async fn challenge_permission_is_disclosed_in_real_consent_html() {
         std::fs::write(path, html).unwrap();
     }
     producer.abort();
+}
+
+// The session cookie a sign-in through an OpenID Connect issuer sets when it names an
+// organization: signed by the account's key, with an `org` fact.
+async fn org_session_cookie(user: &Keys, org: &str) -> String {
+    use keycast_api::ucan_auth::{nostr_pubkey_to_did, NostrKeyMaterial};
+    let did = nostr_pubkey_to_did(&user.public_key());
+    let token = ucan::builder::UcanBuilder::default()
+        .issued_by(&NostrKeyMaterial::from_keys(user.clone()))
+        .for_audience(&did)
+        .with_lifetime(3600)
+        .with_fact(serde_json::json!({
+            "tenant_id": 1,
+            "email": "",
+            "redirect_origin": "https://login.example",
+            "org": org,
+        }))
+        .build()
+        .unwrap()
+        .sign()
+        .await
+        .unwrap()
+        .encode()
+        .unwrap();
+    format!("keycast_session={token}")
+}
+
+async fn issued_org(pool: &PgPool, pubkey: &str) -> Option<String> {
+    sqlx::query_scalar("DELETE FROM oauth_codes WHERE user_pubkey = $1 RETURNING org")
+        .bind(pubkey)
+        .fetch_one(pool)
+        .await
+        .expect("one issued code")
+}
+
+// The new grant belongs to the organization of the session, so an approval made in another
+// organization (or in none) does not stand in for it, and its handle does not replace it.
+#[tokio::test]
+#[serial]
+async fn an_approval_covers_its_own_organization_only() {
+    let (pool, server_keys) = setup().await;
+    let keys = Keys::generate();
+    let mut user = signed_in_user(&pool, &server_keys).await;
+    sqlx::query("UPDATE users SET pubkey = $1 WHERE pubkey = $2")
+        .bind(keys.public_key().to_hex())
+        .bind(&user.pubkey)
+        .execute(&pool)
+        .await
+        .unwrap();
+    user.pubkey = keys.public_key().to_hex();
+    add_authorization(&pool, &user.pubkey, Some("social")).await;
+    let (_, handle) =
+        add_authorization_in(&pool, &user.pubkey, Some("social"), Some("org-a")).await;
+    user.handle = handle;
+
+    user.cookie = org_session_cookie(&keys, "org-b").await;
+    for with_handle in [true, false] {
+        let page = page_for(&pool, &user, APP, Some("policy:social"), with_handle, None).await;
+        assert_eq!(page, Page::Consent, "with_handle={with_handle}");
+    }
+
+    user.cookie = org_session_cookie(&keys, "org-a").await;
+    for with_handle in [true, false] {
+        let page = page_for(&pool, &user, APP, Some("policy:social"), with_handle, None).await;
+        assert_eq!(page, Page::ApprovedSilently, "with_handle={with_handle}");
+        assert_eq!(
+            issued_org(&pool, &user.pubkey).await.as_deref(),
+            Some("org-a")
+        );
+    }
+}
+
+// Consent in a session of an organization puts that organization on the code.
+#[tokio::test]
+#[serial]
+async fn an_explicit_approval_records_the_session_organization() {
+    let (pool, _) = setup().await;
+    let keys = Keys::generate();
+    let pubkey = keys.public_key().to_hex();
+    sqlx::query(
+        "INSERT INTO users (pubkey, tenant_id, email_verified, created_at, updated_at)
+         VALUES ($1, 1, false, NOW(), NOW())",
+    )
+    .bind(&pubkey)
+    .execute(&pool)
+    .await
+    .unwrap();
+    let (auth_state, _producer) = common::create_test_auth_state(pool.clone());
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&org_session_cookie(&keys, "org-a").await).unwrap(),
+    );
+    let request: ApproveRequest = serde_json::from_value(serde_json::json!({
+        "approved": true,
+        "client_id": "test-app",
+        "redirect_uri": format!("{APP}/callback"),
+        "scope": "policy:social",
+    }))
+    .unwrap();
+    let response = authorize_post(
+        common::test_tenant(),
+        State(auth_state),
+        headers,
+        axum::Json(request),
+    )
+    .await
+    .unwrap_or_else(|e| panic!("approval failed: {e:?}"));
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(issued_org(&pool, &pubkey).await.as_deref(), Some("org-a"));
 }

@@ -250,8 +250,20 @@ pub(crate) fn normalize_registration_email(email: &str) -> Result<String, &'stat
     Ok(normalized)
 }
 
+/// The session UCAN fact naming the organization the person signed in to.
+const SESSION_ORG_FACT: &str = "org";
+
+/// Who a session cookie signs in, and the organization the sign-in named, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Session {
+    pub pubkey: String,
+    pub org: Option<String>,
+}
+
 /// Generate UCAN token signed by user's key (self-signed)
 /// redirect_origin identifies which app/authorization this token is for
+/// org is the organization the person signed in to (`OIDC_ORG_CLAIM`); grants approved with
+/// this session record it
 pub(crate) async fn generate_ucan_token(
     user_keys: &Keys,
     tenant_id: i64,
@@ -259,6 +271,7 @@ pub(crate) async fn generate_ucan_token(
     redirect_origin: &str,
     relays: Option<&[String]>,
     status: Option<&keycast_core::types::user::UserStatus>,
+    org: Option<&str>,
 ) -> Result<String, AuthError> {
     use crate::ucan_auth::{nostr_pubkey_to_did, NostrKeyMaterial};
     use serde_json::json;
@@ -281,6 +294,10 @@ pub(crate) async fn generate_ucan_token(
         if !s.is_active() {
             facts_obj["account_status"] = json!(s.as_str());
         }
+    }
+
+    if let Some(org) = org {
+        facts_obj[SESSION_ORG_FACT] = json!(org);
     }
 
     let facts = facts_obj;
@@ -996,6 +1013,21 @@ pub(crate) async fn extract_user_and_origin_from_token(
     }
 }
 
+/// The person and organization of a valid session cookie; `None` without one.
+pub(crate) async fn session_from_cookie(headers: &HeaderMap, tenant_id: i64) -> Option<Session> {
+    let token = extract_ucan_from_cookie(headers)?;
+    let (pubkey, _redirect_origin, _bunker_pubkey, ucan) =
+        crate::ucan_auth::validate_ucan_token(&format!("Bearer {token}"), tenant_id)
+            .await
+            .ok()?;
+    let org = ucan
+        .facts()
+        .iter()
+        .find_map(|fact| fact.get(SESSION_ORG_FACT).and_then(|value| value.as_str()))
+        .map(str::to_string);
+    Some(Session { pubkey, org })
+}
+
 /// Extract UCAN token from Cookie header
 pub(crate) fn extract_ucan_from_cookie(headers: &HeaderMap) -> Option<String> {
     let cookie_header = headers.get("cookie")?.to_str().ok()?;
@@ -1617,6 +1649,7 @@ pub async fn login(
         &redirect_origin,
         None,
         status_ref,
+        None,
     )
     .await?;
 
@@ -1839,6 +1872,7 @@ pub async fn create_bunker(
             client_pubkey: None,
             authorization_handle: None,
             handle_expires_at,
+            org: None,
         })
         .await?;
 
@@ -2315,6 +2349,7 @@ async fn perform_email_verification(
         &redirect_origin,
         None,
         user_status.as_ref(),
+        None,
     )
     .await?;
 
@@ -5913,8 +5948,16 @@ pub async fn change_key(
 
     // Every fallible response input is ready before custody can mutate.
     let redirect_origin = extract_origin_from_headers(&headers)?;
-    let ucan_token =
-        generate_ucan_token(&new_keys, tenant_id, &email, &redirect_origin, None, None).await?;
+    let ucan_token = generate_ucan_token(
+        &new_keys,
+        tenant_id,
+        &email,
+        &redirect_origin,
+        None,
+        None,
+        None,
+    )
+    .await?;
     let cookie = format!(
         "keycast_session={ucan_token}; HttpOnly; Secure; SameSite=Lax; Path=/; Max-Age=86400"
     );
@@ -8585,6 +8628,7 @@ mod tests {
             "http://localhost:3000",
             None,
             None,
+            None,
         )
         .await
         .unwrap();
@@ -8655,6 +8699,7 @@ mod tests {
             1_i64,
             "delete@example.com",
             "http://localhost:3000",
+            None,
             None,
             None,
         )

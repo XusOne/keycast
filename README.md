@@ -279,7 +279,7 @@ Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` send
 | `OIDC_SUBJECT_CLAIM` | `sub` | The string claim that identifies the person |
 | `OIDC_REQUIRED_CLAIMS` | *(none)* | Comma-separated claims that must be present and non-empty, else the sign-in is refused |
 | `OIDC_RECORDED_CLAIMS` | *(none)* | Comma-separated claims kept on the identity (`user_identities.claims`) at each sign-in |
-| `OIDC_ORG_CLAIM` | *(none)* | A claim naming the person's organization; when set, the sign-in is refused unless its value is in `OIDC_ALLOWED_ORGS` |
+| `OIDC_ORG_CLAIM` | *(none)* | A claim naming the person's organization; when set, the sign-in is refused unless its value is in `OIDC_ALLOWED_ORGS`. The session carries the organization and every grant approved with it records it (`oauth_authorizations.org`), so one tenant can serve several organizations and a [service revocation](docs/SERVICE_GRANT_REVOCATION.md) can end one organization's grants only. An app approved in one organization asks again in another |
 | `OIDC_ALLOWED_ORGS` | *(none)* | Comma-separated organizations accepted; required when `OIDC_ORG_CLAIM` is set |
 | `OIDC_DISPLAY_NAME` | `Single sign-on` | Name for the sign-in button |
 

@@ -14,9 +14,11 @@ pub struct RememberedAuthorization {
     pub id: i32,
     pub is_first_party: bool,
     pub policy_id: Option<i32>,
+    /// The organization the grant was made in, if any.
+    pub org: Option<String>,
 }
 
-/// An authorization revoked by [`OAuthAuthorizationRepository::revoke_all_for_user`].
+/// An authorization revoked by [`OAuthAuthorizationRepository::revoke_for_user`].
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct RevokedAuthorization {
     pub id: i32,
@@ -40,6 +42,8 @@ pub struct CreateOAuthAuthorizationParams {
     pub client_pubkey: Option<String>,
     pub authorization_handle: Option<String>,
     pub handle_expires_at: DateTime<Utc>,
+    /// The organization the person was signed in to (see `OIDC_ORG_CLAIM`), if any.
+    pub org: Option<String>,
 }
 
 /// Repository for OAuth authorization database operations.
@@ -132,7 +136,7 @@ impl OAuthAuthorizationRepository {
         tenant_id: i64,
     ) -> Result<Option<RememberedAuthorization>, RepositoryError> {
         sqlx::query_as::<_, RememberedAuthorization>(
-            "SELECT id, is_first_party, policy_id FROM oauth_authorizations
+            "SELECT id, is_first_party, policy_id, org FROM oauth_authorizations
              WHERE authorization_handle = $1
                AND user_pubkey = $2
                AND redirect_origin = $3
@@ -164,8 +168,8 @@ impl OAuthAuthorizationRepository {
              (tenant_id, user_pubkey, redirect_origin, client_id, bunker_public_key,
               secret_hash, relays, policy_id, is_first_party, client_pubkey,
               connected_client_pubkey, verified_client_pubkey, authorization_handle,
-              handle_expires_at, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $10, $11, $12, $13, $14)
+              handle_expires_at, created_at, updated_at, org)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $10, $10, $11, $12, $13, $14, $15)
              RETURNING id",
         )
         .bind(params.tenant_id)
@@ -182,6 +186,7 @@ impl OAuthAuthorizationRepository {
         .bind(params.handle_expires_at)
         .bind(now)
         .bind(now)
+        .bind(&params.org)
         .fetch_one(&self.pool)
         .await
         .map_err(Into::into)
@@ -226,8 +231,8 @@ impl OAuthAuthorizationRepository {
                  (tenant_id, user_pubkey, redirect_origin, client_id, bunker_public_key,
                   secret_hash, relays, policy_id, is_first_party, client_pubkey,
                   connected_client_pubkey, verified_client_pubkey, authorization_handle,
-                  handle_expires_at, created_at, updated_at)
-             SELECT $1, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $21, $22, $23, $24, $24
+                  handle_expires_at, created_at, updated_at, org)
+             SELECT $1, $13, $14, $15, $16, $17, $18, $19, $20, $21, $21, $21, $22, $23, $24, $24, $25
              FROM live_claim
              RETURNING id",
         )
@@ -255,6 +260,7 @@ impl OAuthAuthorizationRepository {
         .bind(&params.authorization_handle)
         .bind(params.handle_expires_at)
         .bind(now)
+        .bind(&params.org)
         .fetch_optional(&mut *tx)
         .await?;
         tx.commit().await?;
@@ -373,24 +379,29 @@ impl OAuthAuthorizationRepository {
         Ok(())
     }
 
-    /// Revoke every active authorization of a user in a tenant, and consume their refresh
-    /// tokens, in one transaction. Returns the revoked authorizations (id and bunker pubkey)
+    /// Revoke a user's active authorizations in a tenant, and consume their refresh tokens, in
+    /// one transaction. With `org`, only the grants made in that organization, and the ones
+    /// with no recorded organization: those may belong to it, so they are never left working.
+    /// Without `org`, every grant. Returns the revoked authorizations (id and bunker pubkey)
     /// so the caller can drop them from the signers' caches. Idempotent: a second call
     /// revokes nothing and returns an empty list.
-    pub async fn revoke_all_for_user(
+    pub async fn revoke_for_user(
         &self,
         user_pubkey: &str,
         tenant_id: i64,
+        org: Option<&str>,
     ) -> Result<Vec<RevokedAuthorization>, RepositoryError> {
         let mut tx = self.pool.begin().await?;
         let revoked: Vec<RevokedAuthorization> = sqlx::query_as(
             "UPDATE oauth_authorizations
              SET revoked_at = NOW(), updated_at = NOW()
              WHERE tenant_id = $1 AND user_pubkey = $2 AND revoked_at IS NULL
+               AND ($3::text IS NULL OR org = $3 OR org IS NULL)
              RETURNING id, bunker_public_key",
         )
         .bind(tenant_id)
         .bind(user_pubkey)
+        .bind(org)
         .fetch_all(&mut *tx)
         .await?;
         if !revoked.is_empty() {
@@ -513,7 +524,7 @@ impl OAuthAuthorizationRepository {
         tenant_id: i64,
     ) -> Result<Vec<RememberedAuthorization>, RepositoryError> {
         sqlx::query_as::<_, RememberedAuthorization>(
-            "SELECT id, is_first_party, policy_id FROM oauth_authorizations
+            "SELECT id, is_first_party, policy_id, org FROM oauth_authorizations
              WHERE user_pubkey = $1
                AND redirect_origin = $2
                AND tenant_id = $3
@@ -836,6 +847,7 @@ mod tests {
                 previous_auth_id: None,
                 state: Some("state"),
                 is_headless: true,
+                org: None,
             })
             .await
             .unwrap();
@@ -859,6 +871,7 @@ mod tests {
             client_pubkey: None,
             authorization_handle: None,
             handle_expires_at: Utc::now() + chrono::Duration::days(30),
+            org: None,
         };
         (code, auth_code, params)
     }
@@ -1016,6 +1029,7 @@ mod tests {
                 client_pubkey: None,
                 authorization_handle: None,
                 handle_expires_at: Utc::now() + chrono::Duration::days(30),
+                org: None,
             })
             .await
             .unwrap();
@@ -1056,6 +1070,7 @@ mod tests {
             client_pubkey,
             authorization_handle: None,
             handle_expires_at: Utc::now() + chrono::Duration::days(30),
+            org: None,
         };
 
         let declared_id = repo

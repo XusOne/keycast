@@ -53,6 +53,8 @@ pub struct OAuthCodeData {
     /// End of the registration's verification window. Lookups that need to tell an expired
     /// registration apart from an absent one select this and decide for themselves.
     pub expires_at: DateTime<Utc>,
+    /// The organization the person was signed in to when the code was issued, if any.
+    pub org: Option<String>,
 }
 
 /// Outcome of trying to reserve one PIN-verification attempt slot.
@@ -85,6 +87,8 @@ pub struct StoreOAuthCodeParams<'a> {
     pub state: Option<&'a str>,
     /// Whether this code is from headless flow (for first_party UCAN fact)
     pub is_headless: bool,
+    /// The organization the person is signed in to (see `OIDC_ORG_CLAIM`), if any.
+    pub org: Option<&'a str>,
 }
 
 /// Parameters for storing OAuth code with pending registration data
@@ -207,8 +211,8 @@ impl OAuthCodeRepository {
     /// Store an OAuth authorization code with PKCE support.
     pub async fn store(&self, params: StoreOAuthCodeParams<'_>) -> Result<(), RepositoryError> {
         sqlx::query(
-            "INSERT INTO oauth_codes (tenant_id, code, user_pubkey, client_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at, previous_auth_id, state, is_headless, created_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)",
+            "INSERT INTO oauth_codes (tenant_id, code, user_pubkey, client_id, redirect_uri, scope, code_challenge, code_challenge_method, expires_at, previous_auth_id, state, is_headless, created_at, org)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
         )
         .bind(params.tenant_id)
         .bind(params.code)
@@ -223,6 +227,7 @@ impl OAuthCodeRepository {
         .bind(params.state)
         .bind(params.is_headless)
         .bind(Utc::now())
+        .bind(params.org)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -814,7 +819,7 @@ impl OAuthCodeRepository {
          pending_email_marketing_consent, \
          pending_email_marketing_app_version, \
          previous_auth_id, state, device_code, is_headless, pin_hash, pin_attempts, \
-         pin_failed_total, pin_sent_at, pin_resend_at, consumed_at, expires_at";
+         pin_failed_total, pin_sent_at, pin_resend_at, consumed_at, expires_at, org";
 
     /// Find a valid (non-expired) OAuth code.
     pub async fn find_valid(
@@ -1758,6 +1763,7 @@ mod tests {
             previous_auth_id: None,
             state: None,
             is_headless: false,
+            org: None,
         })
         .await
         .unwrap();
@@ -2836,6 +2842,7 @@ mod tests {
                     previous_auth_id: None,
                     state: None,
                     is_headless: true,
+                    org: None,
                 },
                 &pending,
             )
@@ -3455,6 +3462,7 @@ mod tests {
                     previous_auth_id: None,
                     state: None,
                     is_headless: true,
+                    org: None,
                 },
                 &pending,
             )
@@ -3515,6 +3523,7 @@ mod tests {
             previous_auth_id: None,
             state: None,
             is_headless: true,
+            org: None,
         })
         .await
         .unwrap();
@@ -3565,6 +3574,7 @@ mod tests {
                     previous_auth_id: None,
                     state: None,
                     is_headless: true,
+                    org: None,
                 },
                 &pending,
             )
@@ -3675,6 +3685,7 @@ mod tests {
                     previous_auth_id: None,
                     state: Some("state-a"),
                     is_headless: true,
+                    org: None,
                 },
                 &pending_a,
             )
@@ -4289,6 +4300,7 @@ mod tests {
                     previous_auth_id: pending.previous_auth_id,
                     state: pending.state.as_deref(),
                     is_headless: pending.is_headless,
+                    org: None,
                 },
                 &pending,
             )
@@ -4363,6 +4375,7 @@ mod tests {
                         previous_auth_id: pending.previous_auth_id,
                         state: pending.state.as_deref(),
                         is_headless: pending.is_headless,
+                        org: None,
                     },
                     &pending,
                 )
@@ -4499,6 +4512,7 @@ mod tests {
                     previous_auth_id: None,
                     state: Some("state-a"),
                     is_headless: true,
+                    org: None,
                 },
                 &pending_a_for_exchange,
             )
@@ -4612,6 +4626,7 @@ mod tests {
             previous_auth_id: None,
             state: None,
             is_headless: true,
+            org: None,
         })
         .await
         .unwrap();

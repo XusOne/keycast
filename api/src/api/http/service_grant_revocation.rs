@@ -28,9 +28,8 @@ pub struct RevokeGrantsRequest {
     pub subject: Option<String>,
     /// Why, for the audit row (e.g. `member_removed`, `member_suspended`).
     pub reason: Option<String>,
-    /// The organization the caller's membership change concerns, recorded on the audit row.
-    /// Grants do not record an organization, so every grant of the account in this tenant is
-    /// revoked whatever this says.
+    /// The organization the membership change concerns: only the grants made in it are revoked,
+    /// and those with no recorded organization. Absent, every grant in the tenant is.
     pub org: Option<String>,
 }
 
@@ -48,6 +47,16 @@ pub struct RevokeGrantsResponse {
     pub pubkey: Option<String>,
     /// Authorizations revoked by this call; 0 when there was nothing left to revoke.
     pub revoked: usize,
+    /// What the call covered: one organization's grants, or every grant in the tenant. A caller
+    /// that named an organization can tell it from a server that revokes the whole tenant.
+    pub scope: RevocationScope,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum RevocationScope {
+    Org,
+    Tenant,
 }
 
 /// Constant-time bearer check against the grant-revocation service credential. Like the
@@ -93,8 +102,9 @@ fn target(req: &RevokeGrantsRequest) -> Result<Target, ApiError> {
     }
 }
 
-/// `POST /api/admin/grants/revoke`: revoke every active OAuth authorization of the account
-/// in this tenant, consume their refresh tokens, and drop them from the signers' caches.
+/// `POST /api/admin/grants/revoke`: revoke the account's active OAuth authorizations in this
+/// tenant (with `org`, that organization's), consume their refresh tokens, and drop them from
+/// the signers' caches.
 /// The account and its key stay; the person can be granted again later. Idempotent.
 pub async fn revoke_grants_service(
     tenant: crate::api::tenant::TenantExtractor,
@@ -155,6 +165,17 @@ fn bounded_note(value: Option<&str>) -> Option<String> {
         .filter(|v| !v.is_empty())
 }
 
+/// The organization to narrow to. A present but empty or oversized one is refused, never
+/// dropped or cut: that would revoke other grants than the caller meant.
+fn revocation_org(value: Option<&str>) -> Result<Option<String>, ApiError> {
+    let Some(value) = value else { return Ok(None) };
+    let value = value.trim();
+    if value.is_empty() || value.len() > MAX_FIELD_BYTES {
+        return Err(ApiError::bad_request("org must be 1 to 255 bytes"));
+    }
+    Ok(Some(value.to_string()))
+}
+
 async fn revoke(
     auth_state: &AuthState,
     tenant_id: i64,
@@ -163,7 +184,12 @@ async fn revoke(
     org: Option<&str>,
 ) -> Result<Json<RevokeGrantsResponse>, ApiError> {
     let reason = bounded_note(reason);
-    let org = bounded_note(org);
+    let org = revocation_org(org)?;
+    let scope = if org.is_some() {
+        RevocationScope::Org
+    } else {
+        RevocationScope::Tenant
+    };
     let pool = auth_state.state.db.clone();
 
     let pubkey = match &target {
@@ -178,11 +204,12 @@ async fn revoke(
         return Ok(Json(RevokeGrantsResponse {
             pubkey: None,
             revoked: 0,
+            scope,
         }));
     };
 
     let revoked = OAuthAuthorizationRepository::new(pool.clone())
-        .revoke_all_for_user(&pubkey, tenant_id)
+        .revoke_for_user(&pubkey, tenant_id, org.as_deref())
         .await?;
 
     if let Some(tx) = &auth_state.auth_tx {
@@ -218,6 +245,7 @@ async fn revoke(
     Ok(Json(RevokeGrantsResponse {
         pubkey: Some(pubkey),
         revoked: revoked.len(),
+        scope,
     }))
 }
 
@@ -300,6 +328,40 @@ mod tests {
         assert_eq!(bounded_note(Some("   ")), None);
         assert_eq!(bounded_note(None), None);
         assert_eq!(bounded_note(Some(&"x".repeat(100))).unwrap().len(), 64);
+    }
+
+    #[test]
+    fn an_org_is_never_widened_to_the_whole_tenant() {
+        assert_eq!(revocation_org(None).unwrap(), None);
+        assert_eq!(
+            revocation_org(Some(" org-1 ")).unwrap(),
+            Some("org-1".to_string())
+        );
+        assert!(revocation_org(Some("  ")).is_err());
+        assert!(revocation_org(Some(&"o".repeat(256))).is_err());
+        assert_eq!(
+            revocation_org(Some(&"o".repeat(255)))
+                .unwrap()
+                .unwrap()
+                .len(),
+            255
+        );
+    }
+
+    #[test]
+    fn the_response_names_its_scope() {
+        for (scope, name) in [
+            (RevocationScope::Org, "org"),
+            (RevocationScope::Tenant, "tenant"),
+        ] {
+            let body = serde_json::to_value(RevokeGrantsResponse {
+                pubkey: None,
+                revoked: 0,
+                scope,
+            })
+            .unwrap();
+            assert_eq!(body["scope"], name);
+        }
     }
 
     #[test]
