@@ -1,7 +1,8 @@
 //! Periodic cleanup for abandoned authentication state and bounded-retention service queues.
 
-use keycast_core::{metrics::METRICS, repositories::AdminAuditEventRepository};
+use keycast_core::{metrics::METRICS, repositories::AdminAuditEventRepository, signature_audit};
 use sqlx::PgPool;
+use std::num::NonZeroU32;
 use std::sync::Arc;
 
 use crate::social_identity::{AppleTokenClient, SocialLoginSettings};
@@ -214,10 +215,38 @@ pub async fn delete_legacy_stale_signup_rows(
     .await
 }
 
+/// Rows one prune transaction may delete, and transactions per cleanup run.
+const SIGNATURE_AUDIT_PRUNE_BATCH: u32 = 5_000;
+const SIGNATURE_AUDIT_PRUNE_BATCHES: u32 = 10;
+
+/// Delete signature audit rows past their retention, in short transactions. What one run
+/// leaves, the next takes.
+async fn prune_signature_audit(pool: &PgPool, days: NonZeroU32) {
+    let mut deleted = 0;
+    for _ in 0..SIGNATURE_AUDIT_PRUNE_BATCHES {
+        match signature_audit::prune(pool, days, SIGNATURE_AUDIT_PRUNE_BATCH).await {
+            Ok(0) => break,
+            Ok(rows) => deleted += rows,
+            Err(error) => {
+                tracing::error!(%error, "Retention task: failed to prune the signature audit");
+                break;
+            }
+        }
+    }
+    if deleted > 0 {
+        tracing::info!(
+            deleted,
+            days = days.get(),
+            "Retention task: pruned the signature audit"
+        );
+    }
+}
+
 /// Remove legacy pre-#366 asynchronous-signup rows, expired OAuth rows, and expired service queues.
 pub fn spawn_cleanup_task(
     pool: PgPool,
     key_manager: Arc<Box<dyn keycast_core::encryption::KeyManager>>,
+    signature_audit_retention: Option<NonZeroU32>,
 ) -> tokio::task::JoinHandle<()> {
     let apple = AppleTokenClient::from_settings(&SocialLoginSettings::from_env());
     tokio::spawn(async move {
@@ -330,6 +359,10 @@ pub fn spawn_cleanup_task(
                     error = %error,
                     "Retention task: failed to delete expired service-deletion audit events"
                 ),
+            }
+
+            if let Some(days) = signature_audit_retention {
+                prune_signature_audit(&pool, days).await;
             }
         }
     })

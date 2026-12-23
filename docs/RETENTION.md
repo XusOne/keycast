@@ -58,3 +58,15 @@ Privacy/legal and the Keycast owner must review indefinite replay tombstones at
 least annually; the next review is September 2027. Tombstones remain necessary
 until all relevant services use bounded, cryptographically verifiable operation
 IDs and the approved migration, replay, retention, and hold conditions are met.
+
+# Signature audit retention
+
+`signature_events` (`SIGNATURE_AUDIT=on`) is append-only. With
+`SIGNATURE_AUDIT_RETENTION_DAYS` set, the cleanup task deletes rows older than that many
+days, oldest first, in transactions of at most 5,000 rows. Each transaction opts in with
+`SET LOCAL keycast.signature_events_retention = 'on'`, which the table's trigger requires;
+nothing else in Keycast sets it. Unset, no row is ever deleted.
+
+`retention_legal_holds` covers deletion requests and account bindings, not this table. To
+keep signature rows for a hold, unset the variable and restart until the hold ends, or
+export the rows first. Lowering the value deletes the newly expired rows within minutes.
