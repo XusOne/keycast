@@ -3,10 +3,17 @@
 
 use nostr_sdk::UnsignedEvent;
 use sqlx::PgPool;
+use std::num::NonZeroU32;
 use std::sync::OnceLock;
 
 /// Environment variable that turns the audit on (`on`); anything else leaves it off.
 pub const SIGNATURE_AUDIT_ENV: &str = "SIGNATURE_AUDIT";
+
+/// Environment variable with the days an audit row is kept; unset keeps every row.
+pub const SIGNATURE_AUDIT_RETENTION_ENV: &str = "SIGNATURE_AUDIT_RETENTION_DAYS";
+
+/// Longest accepted retention, a hundred years.
+const MAX_RETENTION_DAYS: u32 = 36_500;
 
 /// Longest stored value of a free-text field (relay URL, group id, request id, reason).
 const MAX_FIELD_BYTES: usize = 512;
@@ -176,6 +183,67 @@ pub async fn record(pool: &PgPool, event: &SignatureEvent) -> Result<(), sqlx::E
     Ok(())
 }
 
+/// Read how many days audit rows are kept.
+///
+/// # Errors
+///
+/// A set value that is not a whole number from 1 to 36500, so a typo stops the start instead
+/// of keeping rows for ever or deleting them early.
+pub fn retention_from_env() -> Result<Option<NonZeroU32>, String> {
+    match std::env::var(SIGNATURE_AUDIT_RETENTION_ENV) {
+        Ok(value) => parse_retention(&value),
+        Err(std::env::VarError::NotPresent) => Ok(None),
+        Err(std::env::VarError::NotUnicode(_)) => Err(invalid_retention()),
+    }
+}
+
+fn invalid_retention() -> String {
+    format!(
+        "{SIGNATURE_AUDIT_RETENTION_ENV} must be a whole number of days from 1 to \
+         {MAX_RETENTION_DAYS}, or unset to keep every row"
+    )
+}
+
+fn parse_retention(value: &str) -> Result<Option<NonZeroU32>, String> {
+    let value = value.trim();
+    if value.is_empty() {
+        return Ok(None);
+    }
+    value
+        .parse::<NonZeroU32>()
+        .ok()
+        .filter(|days| days.get() <= MAX_RETENTION_DAYS)
+        .map(Some)
+        .ok_or_else(invalid_retention)
+}
+
+/// Delete the audit rows older than `days`, among the `batch` oldest, and return how many.
+/// Zero means none of the oldest rows has expired; anything else means more may be left.
+///
+/// The append-only trigger admits the delete because this transaction, and only this one, sets
+/// `keycast.signature_events_retention`. Rows are taken in `id` order, which is the order they
+/// were written, so no index on `created_at` is needed.
+pub async fn prune(pool: &PgPool, days: NonZeroU32, batch: u32) -> Result<u64, sqlx::Error> {
+    let mut tx = pool.begin().await?;
+    sqlx::query("SET LOCAL keycast.signature_events_retention = 'on'")
+        .execute(&mut *tx)
+        .await?;
+    let deleted = sqlx::query(
+        "DELETE FROM signature_events WHERE id IN ( \
+             SELECT id FROM ( \
+                 SELECT id, created_at FROM signature_events ORDER BY id LIMIT $2 \
+             ) oldest \
+             WHERE created_at < now() - make_interval(days => $1::int))",
+    )
+    .bind(i64::from(days.get()))
+    .bind(i64::from(batch))
+    .execute(&mut *tx)
+    .await?
+    .rows_affected();
+    tx.commit().await?;
+    Ok(deleted)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -205,6 +273,15 @@ mod tests {
         assert!(!parse_enabled(Some("true")));
         assert!(parse_enabled(Some("on")));
         assert!(parse_enabled(Some(" ON ")));
+    }
+
+    #[test]
+    fn retention_is_off_when_unset_and_a_bad_value_is_an_error() {
+        assert_eq!(parse_retention(""), Ok(None));
+        assert_eq!(parse_retention(" 365 "), Ok(NonZeroU32::new(365)));
+        for bad in ["0", "-1", "36501", "1y", "off"] {
+            assert!(parse_retention(bad).is_err(), "{bad}");
+        }
     }
 
     #[test]
@@ -379,5 +456,72 @@ mod database_tests {
             .unwrap();
         tx.commit().await.unwrap();
         assert_eq!(deleted.rows_affected(), 2);
+    }
+
+    #[tokio::test]
+    async fn pruning_deletes_only_rows_past_the_retention_in_batches() {
+        let pool = pool().await;
+        // A schema of its own: the prune takes the oldest rows of the whole table.
+        let schema = format!("prune_{}", uuid::Uuid::new_v4().simple());
+        let options = pool
+            .connect_options()
+            .as_ref()
+            .clone()
+            .options([("search_path", schema.as_str())]);
+        for statement in [
+            format!("CREATE SCHEMA {schema}"),
+            format!("CREATE TABLE {schema}.signature_events (LIKE public.signature_events INCLUDING ALL)"),
+            format!(
+                "CREATE TRIGGER append_only BEFORE UPDATE OR DELETE ON {schema}.signature_events \
+                 FOR EACH ROW EXECUTE FUNCTION public.signature_events_append_only()"
+            ),
+        ] {
+            sqlx::query(&statement).execute(&pool).await.unwrap();
+        }
+        // One connection: a prune that needed a second would time out here.
+        let own = sqlx::postgres::PgPoolOptions::new()
+            .max_connections(1)
+            .connect_with(options)
+            .await
+            .unwrap();
+        for age_days in [800, 400, 366, 364, 0] {
+            sqlx::query(
+                "INSERT INTO signature_events \
+                 (created_at, tenant_id, user_pubkey, authorization_id, is_oauth, transport, \
+                  method, outcome) \
+                 VALUES (now() - make_interval(days => $1), 1, $2, 1, true, 'http', \
+                         'sign_event', 'signed')",
+            )
+            .bind(age_days)
+            .bind(age_days.to_string())
+            .execute(&own)
+            .await
+            .unwrap();
+        }
+        let left = || async {
+            sqlx::query_scalar::<_, String>("SELECT user_pubkey FROM signature_events ORDER BY id")
+                .fetch_all(&own)
+                .await
+                .unwrap()
+        };
+        let year = NonZeroU32::new(365).unwrap();
+
+        assert_eq!(prune(&own, year, 2).await.unwrap(), 2);
+        assert_eq!(left().await, ["366", "364", "0"]);
+        assert_eq!(prune(&own, year, 2).await.unwrap(), 1);
+        assert_eq!(prune(&own, year, 2).await.unwrap(), 0);
+        assert_eq!(left().await, ["364", "0"]);
+
+        // The opt-in ended with the prune's transaction, on the same connection.
+        assert!(sqlx::query("DELETE FROM signature_events")
+            .execute(&own)
+            .await
+            .is_err());
+
+        own.close().await;
+        sqlx::query(&format!("DROP SCHEMA {schema} CASCADE"))
+            .execute(&pool)
+            .await
+            .unwrap();
     }
 }

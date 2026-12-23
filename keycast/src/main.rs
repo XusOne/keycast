@@ -1285,6 +1285,13 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         eprintln!("\n❌ Configuration Error:\n{}\n", e);
         std::process::exit(1);
     }
+    let signature_audit_retention = match keycast_core::signature_audit::retention_from_env() {
+        Ok(days) => days,
+        Err(e) => {
+            eprintln!("\n❌ Configuration Error:\n{}\n", e);
+            std::process::exit(1);
+        }
+    };
     if let Err(e) = validate_oauth_settings() {
         eprintln!("\n❌ Configuration Error:\n{}\n", e);
         std::process::exit(1);
@@ -1584,6 +1591,7 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
     let _auth_cleanup_handle = keycast_api::auth_cleanup::spawn_cleanup_task(
         api_state.db.clone(),
         api_state.key_manager.clone(),
+        signature_audit_retention,
     );
 
     // Set global state for routes that use it
