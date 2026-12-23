@@ -502,6 +502,10 @@ impl HttpRpcHandler {
     /// refused request costs nothing.
     async fn check_signing_rate(&self) -> Result<(), HandlerError> {
         signing_rate::check(self.tenant_id, &self.user_pubkey_hex()).await?;
+        // The store may have taken seconds: nothing signs past the expiry.
+        if !self.is_valid() {
+            return Err(HandlerError::AuthorizationInvalid);
+        }
         Ok(())
     }
 

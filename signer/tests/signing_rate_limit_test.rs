@@ -11,16 +11,25 @@ use nostr_sdk::nips::nip44;
 use nostr_sdk::prelude::*;
 use sqlx::PgPool;
 use std::num::NonZeroU32;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::Arc;
+use std::time::Duration;
 use uuid::Uuid;
 
 /// Admits the first `limit` signatures of the one person in this process.
 struct TestBudget(AtomicU32);
 
+/// Admit everything, but only after the grants of the expiry test have expired.
+static SLOW: AtomicBool = AtomicBool::new(false);
+const SLOW_ANSWER: Duration = Duration::from_millis(600);
+
 #[async_trait]
 impl SigningBudget for TestBudget {
     async fn take(&self, _: i64, _: &str, limit: NonZeroU32) -> Result<Admission, String> {
+        if SLOW.load(Ordering::SeqCst) {
+            tokio::time::sleep(SLOW_ANSWER).await;
+            return Ok(Admission::Admitted);
+        }
         if self.0.fetch_add(1, Ordering::SeqCst) < limit.get() {
             Ok(Admission::Admitted)
         } else {
@@ -143,5 +152,22 @@ async fn nip46_and_direct_signing_share_the_budget_and_answer_rate_limited() {
             ("signed".to_string(), None),
             ("refused".to_string(), Some("rate_limited".to_string())),
         ]
+    );
+
+    // A grant that expires while the store takes its time signs nothing.
+    SLOW.store(true, Ordering::SeqCst);
+    let event = EventBuilder::text_note("too late").build(user.public_key());
+    let expiring =
+        |handler: Nip46Handler| handler.with_expires_at(Some(chrono::Utc::now() + SLOW_ANSWER / 2));
+    let handler = expiring(handler);
+    let refused = sign_over_nip46(&handler, &client, &event).await;
+    assert_eq!(
+        refused["error"],
+        "Permission denied: Authorization has expired"
+    );
+    let direct = expiring(handler).sign_event_direct(event).await;
+    assert_eq!(
+        direct.unwrap_err().to_string(),
+        "Permission denied: Authorization has expired"
     );
 }

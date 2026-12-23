@@ -2385,6 +2385,8 @@ impl SigningHandler for Nip46Handler {
         let group = self.validate_group_authorization().await?;
         // Boxed as the core type, which the HTTP route answers as 429 or 503.
         signing_rate::check(self.tenant_id, &self.user_keys.public_key().to_hex()).await?;
+        // The store may have taken seconds: nothing signs past the expiry.
+        self.ensure_authorization_active()?;
 
         // Canonicalize the pubkey to match the signer keys, matching SigningSession::sign_event behavior.
         // This prevents producing an event where event.pubkey disagrees with the keypair that signed it.
@@ -2494,6 +2496,8 @@ impl Nip46Handler {
             self.ensure_authorization_active()?;
             let group = self.validate_group_authorization().await?;
             signing_rate::check(self.tenant_id, &self.user_keys.public_key().to_hex()).await?;
+            // The store may have taken seconds: nothing signs past the expiry.
+            self.ensure_authorization_active()?;
 
             // Sign the event with user keys (CPU-bound, use spawn_blocking)
             let signed_event = {

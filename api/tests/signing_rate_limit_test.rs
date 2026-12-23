@@ -13,21 +13,28 @@ use keycast_api::api::http::{
     nostr_rpc::{nostr_rpc, NostrRpcRequest},
     routes::AuthState,
 };
+use keycast_api::handlers::http_rpc_handler::{HandlerError, HttpRpcHandler};
 use keycast_api::ucan_auth::{nostr_pubkey_to_did, NostrKeyMaterial};
 use keycast_core::metrics::METRICS;
 use keycast_core::signing_rate::{self, Admission, SigningBudget};
+use keycast_core::signing_session::SigningSession;
 use nostr_sdk::prelude::*;
 use serde_json::{json, Value};
 use serial_test::serial;
 use sqlx::PgPool;
 use std::collections::HashMap;
 use std::num::NonZeroU32;
-use std::sync::{Arc, LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock};
+use std::time::Duration;
 use ucan::builder::UcanBuilder;
 use uuid::Uuid;
 
 /// Signatures left per person; `None` is a store that does not answer.
 static LEFT: LazyLock<Mutex<HashMap<String, Option<u32>>>> = LazyLock::new(Mutex::default);
+
+/// This key's signatures are admitted, but only after its grant has expired.
+static SLOW: OnceLock<String> = OnceLock::new();
+const SLOW_ANSWER: Duration = Duration::from_millis(600);
 
 struct TestBudget;
 
@@ -40,6 +47,10 @@ impl SigningBudget for TestBudget {
         _limit: NonZeroU32,
     ) -> Result<Admission, String> {
         assert_eq!(tenant_id, 1, "the budget is the tenant's");
+        if SLOW.get().is_some_and(|slow| slow == user_pubkey) {
+            tokio::time::sleep(SLOW_ANSWER).await;
+            return Ok(Admission::Admitted);
+        }
         match LEFT.lock().unwrap().get_mut(user_pubkey) {
             Some(Some(0)) => Ok(Admission::Exhausted { retry_after: 17 }),
             Some(Some(left)) => {
@@ -58,11 +69,15 @@ struct Person {
     pool: PgPool,
 }
 
+/// Installed once per process; every later call finds it there.
+fn install_budget() {
+    let _ = signing_rate::install(NonZeroU32::new(60).unwrap(), Arc::new(TestBudget));
+}
+
 /// A person with `left` signatures and a grant whose policy allows kinds 0, 1 and 13.
 async fn person(left: Option<u32>) -> Person {
     std::env::set_var("SIGNATURE_AUDIT", "on");
-    // Installed once per process; every later call finds it there.
-    let _ = signing_rate::install(NonZeroU32::new(60).unwrap(), Arc::new(TestBudget));
+    install_budget();
 
     let pool = common::setup_test_db().await;
     let (state, _producer) = common::create_test_auth_state(pool.clone());
@@ -340,4 +355,30 @@ async fn a_store_that_does_not_answer_signs_nothing() {
     }
     assert_eq!(count("rate_unavailable") - unavailable, 2);
     assert_eq!(person.audit().await, vec![]);
+}
+
+#[tokio::test]
+#[serial]
+async fn a_grant_that_expires_while_the_store_answers_signs_nothing() {
+    install_budget();
+    let keys = Keys::generate();
+    let event = EventBuilder::text_note("too late").build(keys.public_key());
+    SLOW.set(keys.public_key().to_hex()).unwrap();
+    let handler = HttpRpcHandler::new(
+        Arc::new(SigningSession::new(keys)),
+        1,
+        1,
+        Some(chrono::Utc::now() + SLOW_ANSWER / 2),
+        None,
+        vec![],
+        true,
+        [0; 32],
+        [1; 32],
+        None,
+    );
+    assert!(handler.is_valid());
+    assert!(matches!(
+        handler.sign_event(event).await,
+        Err(HandlerError::AuthorizationInvalid)
+    ));
 }
