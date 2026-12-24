@@ -39,6 +39,10 @@ pub struct OidcSettings {
     /// The organizations accepted (`OIDC_ALLOWED_ORGS`, comma-separated); required, and
     /// enforced, when `OIDC_ORG_CLAIM` is set.
     pub allowed_orgs: Vec<String>,
+    /// Optional (`OIDC_ORG_SELECT_URL`). When set, a sign-in refused because the token names an
+    /// organization this deployment does not accept shows a link to this page, so the person can
+    /// pick an accepted organization and return. Unset (the default) shows a plain refusal.
+    pub org_select_url: Option<String>,
 }
 
 /// An `https` URL, or `http` only for exactly `localhost` or `127.0.0.1` (any port), for
@@ -130,6 +134,16 @@ impl OidcSettings {
         if org_claim.is_some() && list(get("OIDC_ALLOWED_ORGS"), ',').is_empty() {
             return Err(OidcSettingsError::Missing("OIDC_ALLOWED_ORGS"));
         }
+        let org_select_url = match get("OIDC_ORG_SELECT_URL") {
+            Some(value) if !is_allowed_issuer_url(&value) => {
+                return Err(OidcSettingsError::Invalid(
+                    "OIDC_ORG_SELECT_URL must be an https URL (http only for localhost or \
+                     127.0.0.1)"
+                        .to_string(),
+                ));
+            }
+            other => other,
+        };
         Ok(Some(Self {
             id,
             issuer,
@@ -143,7 +157,28 @@ impl OidcSettings {
             display_name: get("OIDC_DISPLAY_NAME").unwrap_or_else(|| "Single sign-on".to_string()),
             org_claim,
             allowed_orgs: list(get("OIDC_ALLOWED_ORGS"), ','),
+            org_select_url,
         }))
+    }
+
+    /// A link to the organization-selection page (`OIDC_ORG_SELECT_URL`), or `None` when that page
+    /// is not configured. The page reads `org` as the organization the app needs, so the link
+    /// names the single accepted organization when there is exactly one, and names none when there
+    /// are several (the person then chooses on the page). It never names the refused organization:
+    /// the page would read that as the one already active and say nothing needs to change. This
+    /// client's id and callback are carried so the page can send the person back here.
+    pub fn org_select_link(&self) -> Option<String> {
+        let mut url = url::Url::parse(self.org_select_url.as_ref()?).ok()?;
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let [only] = self.allowed_orgs.as_slice() {
+                pairs.append_pair("org", only);
+            }
+            pairs
+                .append_pair("client_id", &self.client_id)
+                .append_pair("redirect_uri", &self.redirect_uri);
+        }
+        Some(url.into())
     }
 
     /// The `user_identities.provider` value for this issuer.
@@ -179,7 +214,9 @@ impl OidcSettings {
         if let Some(org_claim) = &self.org_claim {
             let org = claims.get(org_claim).and_then(Value::as_str);
             if !org.is_some_and(|org| self.allowed_orgs.iter().any(|allowed| allowed == org)) {
-                return Err(OidcClaimsError::OrgNotAllowed);
+                return Err(OidcClaimsError::OrgNotAllowed {
+                    org: org.map(str::to_string),
+                });
             }
         }
         let org = self
@@ -220,8 +257,11 @@ pub enum OidcClaimsError {
     MissingSubject,
     #[error("the ID token lacks the required claim {0}")]
     MissingRequiredClaim(String),
-    #[error("the ID token names an organization this deployment does not accept")]
-    OrgNotAllowed,
+    #[error("the ID token names an organization this deployment does not accept{}", org.as_deref().map(|o| format!(" ({o})")).unwrap_or_default())]
+    OrgNotAllowed {
+        /// The refused organization from the token's org claim, when it carried one.
+        org: Option<String>,
+    },
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -366,16 +406,67 @@ mod tests {
             .identity_from_claims(&claims(serde_json::json!({ "sub": "u", "org": "org-2" })))
             .unwrap();
         assert_eq!(identity.org.as_deref(), Some("org-2"));
-        for bad in [
-            serde_json::json!({ "sub": "u", "org": "org-3" }),
-            serde_json::json!({ "sub": "u" }),
-            serde_json::json!({ "sub": "u", "org": ["org-1"] }),
+        for (bad, refused_org) in [
+            (
+                serde_json::json!({ "sub": "u", "org": "org-3" }),
+                Some("org-3"),
+            ),
+            (serde_json::json!({ "sub": "u" }), None),
+            (serde_json::json!({ "sub": "u", "org": ["org-1"] }), None),
         ] {
             assert_eq!(
                 s.identity_from_claims(&claims(bad)),
-                Err(OidcClaimsError::OrgNotAllowed)
+                Err(OidcClaimsError::OrgNotAllowed {
+                    org: refused_org.map(str::to_string),
+                })
             );
         }
+    }
+
+    #[test]
+    fn org_select_link_is_built_only_when_the_page_is_configured() {
+        // Unset by default: no link, so a refused org shows the plain refusal page.
+        let plain = settings(&[("OIDC_ORG_CLAIM", "org"), ("OIDC_ALLOWED_ORGS", "org-1")])
+            .unwrap()
+            .unwrap();
+        assert_eq!(plain.org_select_url, None);
+        assert_eq!(plain.org_select_link(), None);
+
+        // Configured, one accepted organization: the link names that organization (the one to
+        // switch to), with this client's id and callback, all encoded.
+        let one = settings(&[
+            ("OIDC_ORG_CLAIM", "org"),
+            ("OIDC_ALLOWED_ORGS", "org 1"),
+            ("OIDC_ORG_SELECT_URL", "https://accounts.example/orgs"),
+            ("OIDC_CLIENT_ID", "keycast&app"),
+            ("OIDC_REDIRECT_URI", "https://kc.example/api/oidc/callback"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            one.org_select_link().unwrap(),
+            "https://accounts.example/orgs?org=org+1&client_id=keycast%26app\
+             &redirect_uri=https%3A%2F%2Fkc.example%2Fapi%2Foidc%2Fcallback"
+        );
+
+        // Configured, several accepted organizations: the link names none, so the page lets the
+        // person choose rather than pointing at one they are not in.
+        let many = settings(&[
+            ("OIDC_ORG_CLAIM", "org"),
+            ("OIDC_ALLOWED_ORGS", "org-1, org-2"),
+            ("OIDC_ORG_SELECT_URL", "https://accounts.example/orgs"),
+            ("OIDC_CLIENT_ID", "kc"),
+            ("OIDC_REDIRECT_URI", "https://kc.example/cb"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            many.org_select_link().unwrap(),
+            "https://accounts.example/orgs?client_id=kc&redirect_uri=https%3A%2F%2Fkc.example%2Fcb"
+        );
+
+        // A non-URL value is refused at settings time.
+        assert!(settings(&[("OIDC_ORG_SELECT_URL", "not a url")]).is_err());
     }
 
     #[test]

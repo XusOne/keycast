@@ -158,12 +158,37 @@ async fn rv18c_extra() {
                         .unwrap(),
                 )
                 .to_string();
+                let route = p.split('?').next().unwrap();
+                let has_code = loc.contains("code=");
                 println!(
-                    "{label:8} {src:12} {m} {:28} -> {s} cors={cors} code={} {}",
-                    p.split('?').next().unwrap(),
-                    loc.contains("code="),
+                    "{label:8} {src:12} {m} {route:28} -> {s} cors={cors} code={has_code} {}",
                     t.chars().take(110).collect::<String>()
                 );
+                // The invariant this harness exists to hold. `none` carries no token and is
+                // only a control, so it is exempt; the three token sources are not.
+                let credentialed = src != "none";
+                match (route, label) {
+                    // A valid, unbound token authorizes the plain protected route on every
+                    // source, header and cookie alike.
+                    ("/user/account", "UNBOUND") if credentialed => {
+                        assert_eq!(s, 200, "unbound {src} token should authorize {route}");
+                    }
+                    // A key-bound token presented without its DPoP proof never authorizes it.
+                    ("/user/account", "BOUND") if credentialed => {
+                        assert_ne!(
+                            s, 200,
+                            "bound {src} token without a proof must not authorize {route}"
+                        );
+                    }
+                    // Nor does it ever mint an authorization code.
+                    ("/atproto/oauth/authorize", "BOUND") if credentialed => {
+                        assert!(
+                            !has_code,
+                            "bound {src} token without a proof must mint no code at {route}"
+                        );
+                    }
+                    _ => {}
+                }
             }
         }
     }
