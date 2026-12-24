@@ -22,7 +22,7 @@
 
 use crate::Error;
 use gcp_auth::TokenProvider;
-use redis::aio::{ConnectionManager, PubSub};
+use redis::aio::{ConnectionManager, ConnectionManagerConfig, PubSub};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio::sync::RwLock;
@@ -315,7 +315,16 @@ impl ValkeyConnectionFactory {
     /// Returns an error if connection fails or token refresh fails.
     pub async fn get_connection_manager(&self) -> Result<ConnectionManager, Error> {
         let client = self.create_client().await?;
-        ConnectionManager::new(client).await.map_err(Error::Redis)
+        // redis-rs multiplies the delay by `factor` (100 by default) from 1 s: after two failed tries it
+        // sleeps 60 to 120 s, and every command waits with it.
+        let config = ConnectionManagerConfig::new()
+            .set_factor(2)
+            .set_max_delay(2_000)
+            .set_connection_timeout(Duration::from_secs(2))
+            .set_number_of_retries(30);
+        ConnectionManager::new_with_config(client, config)
+            .await
+            .map_err(Error::Redis)
     }
 
     /// Get a Pub/Sub connection.
