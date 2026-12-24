@@ -337,6 +337,37 @@ pub async fn generate_server_signed_ucan(
     admin_role: Option<&str>,
     status: Option<&keycast_core::types::user::UserStatus>,
 ) -> Result<String, AuthError> {
+    generate_bound_server_ucan(
+        user_pubkey,
+        tenant_id,
+        email,
+        redirect_origin,
+        bunker_pubkey,
+        server_keys,
+        is_first_party,
+        admin_role,
+        status,
+        None,
+    )
+    .await
+}
+
+/// [`generate_server_signed_ucan`], bound to the DPoP key with this thumbprint when there is one:
+/// the token's `cnf.jkt` (RFC 9449 §6.1), which every route that takes the token then holds the
+/// request to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_bound_server_ucan(
+    user_pubkey: &nostr_sdk::PublicKey,
+    tenant_id: i64,
+    email: &str,
+    redirect_origin: &str,
+    bunker_pubkey: Option<&str>,
+    server_keys: &Keys,
+    is_first_party: bool,
+    admin_role: Option<&str>,
+    status: Option<&keycast_core::types::user::UserStatus>,
+    dpop_jkt: Option<&str>,
+) -> Result<String, AuthError> {
     use serde_json::json;
 
     let mut facts = json!({
@@ -357,6 +388,9 @@ pub async fn generate_server_signed_ucan(
         if !s.is_active() {
             facts["account_status"] = json!(s.as_str());
         }
+    }
+    if let Some(jkt) = dpop_jkt {
+        facts["cnf"] = json!({ "jkt": jkt });
     }
 
     sign_server_ucan(
@@ -936,14 +970,16 @@ pub(crate) async fn extract_user_for_authorization_management(
     headers: &HeaderMap,
     tenant_id: i64,
 ) -> Result<String, AuthError> {
-    let bearer = match headers.get("Authorization") {
+    // Accept either `Bearer <token>` or `DPoP <token>` (RFC 9449 §7.1); the scheme by itself
+    // proves nothing, and whether a proof is needed is decided by the token's own `cnf.jkt`.
+    let authorization = match headers.get("Authorization") {
         Some(value) => {
             let value = value.to_str().map_err(|_| AuthError::InvalidToken)?;
-            value.starts_with("Bearer ").then(|| value.to_string())
+            (value.starts_with("Bearer ") || value.starts_with("DPoP ")).then(|| value.to_string())
         }
         None => None,
     };
-    let auth_header = bearer
+    let auth_header = authorization
         .or_else(|| extract_ucan_from_cookie(headers).map(|token| format!("Bearer {}", token)))
         .ok_or(AuthError::MissingToken)?;
 
@@ -986,11 +1022,12 @@ pub(crate) async fn extract_user_and_origin_from_token(
     headers: &HeaderMap,
     tenant_id: i64,
 ) -> Result<(String, String, Option<String>), AuthError> {
-    // Try Bearer token first
+    // Try the Authorization header first. Accept either `Bearer <token>` or `DPoP <token>`
+    // (RFC 9449 §7.1); the token's own `cnf.jkt` decides whether a proof is required.
     if let Some(auth_header) = headers.get("Authorization") {
         let auth_str = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
 
-        if auth_str.starts_with("Bearer ") {
+        if auth_str.starts_with("Bearer ") || auth_str.starts_with("DPoP ") {
             // Validate UCAN token and extract user pubkey, redirect_origin, and bunker_pubkey
             return crate::ucan_auth::extract_user_from_ucan(headers, tenant_id)
                 .await
@@ -1037,6 +1074,17 @@ pub(crate) fn extract_ucan_from_cookie(headers: &HeaderMap) -> Option<String> {
     for cookie in cookie_header.split(';') {
         let cookie = cookie.trim();
         if let Some(token) = cookie.strip_prefix("keycast_session=") {
+            // A key-bound access token is not a session. Report no session cookie so a bound
+            // token cannot stand in for one on any cookie path (its DPoP proof is never sent with
+            // a cookie, so it could never be held to its key here). Sessions are user-signed and
+            // carry no `cnf.jkt`, so this never drops a real session. This is the one place every
+            // cookie reader funnels through, so the rule holds for all of them at once.
+            if let Ok(ucan) = ucan::Ucan::try_from_token_string(token) {
+                if crate::ucan_auth::extract_cnf_jkt_from_ucan(&ucan).is_some() {
+                    tracing::warn!("Ignored a DPoP-bound token presented as a session cookie");
+                    return None;
+                }
+            }
             return Some(token.to_string());
         }
     }
@@ -6283,6 +6331,57 @@ mod tests {
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(response.headers()["Retry-After"], "1");
+    }
+
+    #[tokio::test]
+    async fn extract_ucan_from_cookie_drops_a_key_bound_token() {
+        use super::extract_ucan_from_cookie;
+        use crate::ucan_auth::{nostr_pubkey_to_did, NostrKeyMaterial};
+        use axum::http::HeaderMap;
+        use nostr_sdk::Keys;
+        use ucan::builder::UcanBuilder;
+
+        async fn session_cookie(fact: Option<serde_json::Value>) -> String {
+            let keys = Keys::generate();
+            let did = nostr_pubkey_to_did(&keys.public_key());
+            let material = NostrKeyMaterial::from_keys(keys);
+            let mut builder = UcanBuilder::default()
+                .issued_by(&material)
+                .for_audience(&did)
+                .with_lifetime(3600);
+            if let Some(fact) = fact {
+                builder = builder.with_fact(fact);
+            }
+            builder
+                .build()
+                .unwrap()
+                .sign()
+                .await
+                .unwrap()
+                .encode()
+                .unwrap()
+        }
+
+        // An ordinary (unbound) session cookie is returned as before.
+        let unbound = session_cookie(None).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("keycast_session={unbound}").parse().unwrap(),
+        );
+        assert_eq!(
+            extract_ucan_from_cookie(&headers).as_deref(),
+            Some(unbound.as_str())
+        );
+
+        // A key-bound token in the cookie is dropped: an access token is not a session.
+        let bound = session_cookie(Some(serde_json::json!({ "cnf": { "jkt": "AAAA" } }))).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("keycast_session={bound}").parse().unwrap(),
+        );
+        assert_eq!(extract_ucan_from_cookie(&headers), None);
     }
 
     #[tokio::test]

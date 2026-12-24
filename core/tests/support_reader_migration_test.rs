@@ -6,7 +6,7 @@ use sqlx::PgPool;
 const MIGRATION: &str =
     include_str!("../../database/migrations/20261110180000_support_reader_column_grants.sql");
 
-const HIDDEN_COLUMNS: [(&str, &str); 48] = [
+const HIDDEN_COLUMNS: [(&str, &str); 49] = [
     ("users", "password_reset_token"),
     ("users", "email_verification_token"),
     ("users", "pending_email_old_token"),
@@ -24,6 +24,7 @@ const HIDDEN_COLUMNS: [(&str, &str); 48] = [
     ("account_claim_tokens", "pending_password_hash"),
     ("email_verification_tokens", "token_hash"),
     ("oauth_refresh_tokens", "token_hash"),
+    ("oauth_refresh_tokens", "dpop_jkt"),
     ("password_reset_tokens", "token_hash"),
     ("authorizations", "secret_hash"),
     ("oauth_authorizations", "secret_hash"),

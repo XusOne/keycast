@@ -40,6 +40,7 @@ use super::social_login_page;
 use crate::brand::BRAND_NAME;
 use crate::login_attempt_limiter::{LoginAttemptAdmission, LoginAttemptLimiter};
 use crate::social_identity::SocialLoginProviders;
+use crate::ucan_auth::{TokenProof, TokenProofError};
 
 /// Generate a 256-bit random authorization handle (64 hex characters)
 /// Used for silent re-authentication in OAuth flows
@@ -394,7 +395,7 @@ pub struct TokenResponse {
     pub bunker_url: String, // Keycast extension - NIP-46 credential
     #[serde(skip_serializing_if = "Option::is_none")]
     pub access_token: Option<String>, // UCAN token for REST RPC API (/api/nostr)
-    pub token_type: String, // RFC 6749 required - "Bearer"
+    pub token_type: String, // RFC 6749 required - "Bearer", or "DPoP" when bound to a key
     pub expires_in: i64,    // RFC 6749 recommended - UCAN expiry in seconds
     #[serde(skip_serializing_if = "Option::is_none")]
     pub scope: Option<String>, // RFC 6749 optional - granted permissions
@@ -410,6 +411,16 @@ pub struct TokenResponse {
     pub org: Option<String>,
 }
 
+/// RFC 9449 §5: a token bound to a key is named `DPoP`, so a client that sent no proof, or that
+/// expects a bearer token, can tell.
+fn token_type(dpop_jkt: Option<&str>) -> &'static str {
+    if dpop_jkt.is_some() {
+        "DPoP"
+    } else {
+        "Bearer"
+    }
+}
+
 #[derive(Debug)]
 pub enum OAuthError {
     WeakPassword(PasswordPolicyError),
@@ -417,6 +428,7 @@ pub enum OAuthError {
     InvalidEmail,
     InvalidRequest(String),
     InvalidGrant(String), // RFC 6749 - for invalid/expired refresh tokens or auth codes
+    InvalidDpopProof(String), // RFC 9449 §5 - the token request's proof is missing or not valid
     /// A database operation failed, so the request could not be judged. Holds
     /// the rendered diagnostic: callers reach this from `sqlx::Error` and from
     /// `RepositoryError`, which has already rendered its own.
@@ -436,12 +448,23 @@ impl OAuthError {
             Self::WeakPassword(_)
             | Self::InvalidEmail
             | Self::InvalidRequest(_)
-            | Self::InvalidGrant(_) => StatusCode::BAD_REQUEST,
+            | Self::InvalidGrant(_)
+            | Self::InvalidDpopProof(_) => StatusCode::BAD_REQUEST,
             Self::Database(_) | Self::Encryption(_) | Self::ServiceUnavailable => {
                 StatusCode::SERVICE_UNAVAILABLE
             }
             Self::TooManyRequests { .. } => StatusCode::TOO_MANY_REQUESTS,
             Self::ServerError(_) => StatusCode::INTERNAL_SERVER_ERROR,
+        }
+    }
+}
+
+impl From<TokenProofError> for OAuthError {
+    fn from(error: TokenProofError) -> Self {
+        match error {
+            TokenProofError::Invalid(reason) => Self::InvalidDpopProof(reason),
+            // Answered as a store that is down: 503 without details.
+            TokenProofError::Unavailable => Self::Database(error.to_string()),
         }
     }
 }
@@ -480,6 +503,16 @@ impl IntoResponse for OAuthError {
                     StatusCode::BAD_REQUEST,
                     Json(serde_json::json!({
                         "error": "invalid_grant",
+                        "error_description": msg
+                    })),
+                )
+                    .into_response();
+            }
+            OAuthError::InvalidDpopProof(msg) => {
+                return (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({
+                        "error": "invalid_dpop_proof",
                         "error_description": msg
                     })),
                 )
@@ -2660,6 +2693,7 @@ pub async fn token(
     tenant: crate::api::tenant::TenantExtractor,
     State(auth_state): State<super::routes::AuthState>,
     axum::Extension(email_sender): axum::Extension<Arc<dyn EmailSender>>,
+    proof: TokenProof,
     TokenRequestBody(req): TokenRequestBody,
 ) -> Result<Response, OAuthError> {
     let tenant_id = tenant.0.id;
@@ -2667,7 +2701,10 @@ pub async fn token(
 
     match grant_type {
         "authorization_code" => {
-            handle_authorization_code_grant(tenant_id, auth_state, email_sender, req).await
+            // Before the code is looked at, so that a refused proof does not spend it.
+            let dpop_jkt = proof.key().await?;
+            handle_authorization_code_grant(tenant_id, auth_state, email_sender, req, dpop_jkt)
+                .await
         }
         "refresh_token" => {
             if let Some(refresh) = req
@@ -2684,7 +2721,7 @@ pub async fn token(
                 .await
                 .into_response());
             }
-            handle_refresh_token_grant(tenant_id, auth_state, req).await
+            handle_refresh_token_grant(tenant_id, auth_state, req, proof).await
         }
         keycast_core::repositories::oauth_device::DEVICE_GRANT_TYPE => {
             Ok(super::oauth_device::exchange(
@@ -2709,8 +2746,11 @@ async fn handle_refresh_token_grant(
     tenant_id: i64,
     auth_state: super::routes::AuthState,
     req: TokenRequest,
+    proof: TokenProof,
 ) -> Result<Response, OAuthError> {
-    finish_refresh_token_grant(handle_refresh_token_grant_inner(tenant_id, auth_state, req).await)
+    finish_refresh_token_grant(
+        handle_refresh_token_grant_inner(tenant_id, auth_state, req, proof).await,
+    )
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2718,6 +2758,7 @@ enum RefreshTokenRejectionReason {
     MissingRefreshToken,
     BindingLookupFailed,
     ClientMismatch,
+    DpopKeyRefused,
     ConsumeFailed,
     DiagnosticLookupFailed,
     TokenNotFound,
@@ -2744,6 +2785,7 @@ impl RefreshTokenRejectionReason {
             Self::MissingRefreshToken => "missing_refresh_token",
             Self::BindingLookupFailed => "refresh_token_binding_lookup_failed",
             Self::ClientMismatch => "refresh_token_client_mismatch",
+            Self::DpopKeyRefused => "refresh_token_dpop_key_refused",
             Self::ConsumeFailed => "refresh_token_consume_failed",
             Self::DiagnosticLookupFailed => "refresh_token_diagnostic_lookup_failed",
             Self::TokenNotFound => "refresh_token_not_found",
@@ -2826,6 +2868,7 @@ async fn handle_refresh_token_grant_inner(
     tenant_id: i64,
     auth_state: super::routes::AuthState,
     req: TokenRequest,
+    proof: TokenProof,
 ) -> Result<Response, RefreshGrantRejection> {
     let pool = &auth_state.state.db;
     let key_manager = auth_state.state.key_manager.as_ref();
@@ -2857,7 +2900,9 @@ async fn handle_refresh_token_grant_inner(
     // refused rather than served.
     //
     // It runs before `consume` so a rejected request does not spend the
-    // token; the binding is read without mutating it.
+    // token; the binding is read without mutating it. The same goes for the
+    // DPoP key a token is bound to (RFC 9449 §5).
+    let mut dpop_jkt = None;
     if let Some(binding) = refresh_token_repo
         .find_binding(&token_hash, tenant_id)
         .await
@@ -2881,6 +2926,18 @@ async fn handle_refresh_token_grant_inner(
                 binding.client_id.as_deref(),
             ));
         }
+        dpop_jkt = proof
+            .refresh_key(binding.dpop_jkt.as_deref())
+            .await
+            .map_err(OAuthError::from)
+            .and_then(|key| key.map_err(|reason| OAuthError::InvalidGrant(reason.into())))
+            .map_err(|error| {
+                refresh_grant_rejection(
+                    error,
+                    RefreshTokenRejectionReason::DpopKeyRefused,
+                    binding.client_id.as_deref(),
+                )
+            })?;
     }
 
     // Consume refresh token atomically (validates + marks as consumed)
@@ -3065,7 +3122,7 @@ async fn handle_refresh_token_grant_inner(
                 stored_client_id.as_deref(),
             )
         })?;
-    let access_token = super::auth::generate_server_signed_ucan(
+    let access_token = super::auth::generate_bound_server_ucan(
         &stored_pubkey,
         tenant_id,
         &email,
@@ -3075,6 +3132,7 @@ async fn handle_refresh_token_grant_inner(
         oauth_auth.is_first_party,
         None,
         user_status.as_ref(),
+        dpop_jkt.as_deref(),
     )
     .await
     .map_err(|error| {
@@ -3088,7 +3146,12 @@ async fn handle_refresh_token_grant_inner(
     // Generate new refresh token (rotation per RFC 9700)
     let new_refresh_token = generate_refresh_token();
     refresh_token_repo
-        .create(&new_refresh_token, oauth_auth.id, tenant_id)
+        .create(
+            &new_refresh_token,
+            oauth_auth.id,
+            tenant_id,
+            dpop_jkt.as_deref(),
+        )
         .await
         .map_err(|error| {
             refresh_grant_rejection(
@@ -3127,7 +3190,7 @@ async fn handle_refresh_token_grant_inner(
     Ok(Json(TokenResponse {
         bunker_url,
         access_token: Some(access_token),
-        token_type: "Bearer".to_string(),
+        token_type: token_type(dpop_jkt.as_deref()).to_string(),
         expires_in: token_expiry_seconds(),
         scope: Some(scope),
         policy: policy_info,
@@ -3144,6 +3207,7 @@ async fn handle_authorization_code_grant(
     auth_state: super::routes::AuthState,
     email_sender: Arc<dyn EmailSender>,
     req: TokenRequest,
+    dpop_jkt: Option<String>,
 ) -> Result<Response, OAuthError> {
     let pool = &auth_state.state.db;
     let key_manager = auth_state.state.key_manager.as_ref();
@@ -3385,6 +3449,7 @@ async fn handle_authorization_code_grant(
             org: org.as_deref(),
             exchange_code: pending_email.is_none().then_some(code.as_str()),
             exchange_code_data: pending_email.is_none().then_some(&auth_code_for_redeem),
+            dpop_jkt: dpop_jkt.as_deref(),
         },
         auth_state,
     )
@@ -3454,6 +3519,8 @@ struct CreateAuthorizationParams<'a> {
     org: Option<&'a str>,
     exchange_code: Option<&'a str>,
     exchange_code_data: Option<&'a OAuthCodeData>,
+    /// Thumbprint of the DPoP key the tokens are bound to, if any.
+    dpop_jkt: Option<&'a str>,
 }
 
 /// Common function to create OAuth authorization and generate TokenResponse
@@ -3476,6 +3543,7 @@ async fn create_oauth_authorization_and_token(
         org,
         exchange_code,
         exchange_code_data,
+        dpop_jkt,
     } = params;
     let pool = &auth_state.state.db;
     let key_manager = auth_state.state.key_manager.as_ref();
@@ -3588,7 +3656,7 @@ async fn create_oauth_authorization_and_token(
 
     // Generate server-signed UCAN for REST RPC API access (after bunker key derivation)
     // is_headless enables first_party fact for account deletion authorization
-    let access_token = super::auth::generate_server_signed_ucan(
+    let access_token = super::auth::generate_bound_server_ucan(
         &nostr_sdk::PublicKey::from_hex(user_pubkey)
             .map_err(|e| OAuthError::InvalidRequest(format!("Invalid public key: {}", e)))?,
         tenant_id,
@@ -3599,6 +3667,7 @@ async fn create_oauth_authorization_and_token(
         is_headless, // first_party fact for headless flow tokens
         None,
         code_exchange_user_status.as_ref(),
+        dpop_jkt,
     )
     .await
     .map_err(|e| OAuthError::InvalidRequest(format!("UCAN generation failed: {:?}", e)))?;
@@ -3692,7 +3761,7 @@ async fn create_oauth_authorization_and_token(
     let refresh_token = generate_refresh_token();
     let refresh_token_repo = RefreshTokenRepository::new(pool.clone());
     refresh_token_repo
-        .create(&refresh_token, auth_id, tenant_id)
+        .create(&refresh_token, auth_id, tenant_id, dpop_jkt)
         .await?;
 
     tracing::debug!("Created refresh token for authorization {}", auth_id);
@@ -3759,7 +3828,7 @@ async fn create_oauth_authorization_and_token(
     Ok(Json(TokenResponse {
         bunker_url,
         access_token: Some(access_token),
-        token_type: "Bearer".to_string(),
+        token_type: token_type(dpop_jkt).to_string(),
         expires_in: token_expiry_seconds(), // UCAN expiry in seconds
         scope: Some(scope.to_string()),
         policy: policy_info,
@@ -5330,6 +5399,7 @@ mod tests {
                 refresh_token: None,
                 device_code: None,
             },
+            TokenProof::default(),
         )
         .await;
 
@@ -5396,6 +5466,7 @@ mod tests {
                 refresh_token: Some("raw-refresh-token-sentinel".to_string()),
                 device_code: None,
             },
+            TokenProof::default(),
         )
         .await;
 
@@ -5452,6 +5523,10 @@ mod tests {
             (
                 RefreshTokenRejectionReason::ClientMismatch,
                 "refresh_token_client_mismatch",
+            ),
+            (
+                RefreshTokenRejectionReason::DpopKeyRefused,
+                "refresh_token_dpop_key_refused",
             ),
             (
                 RefreshTokenRejectionReason::ConsumeFailed,
@@ -5593,6 +5668,7 @@ mod tests {
                 created_at: now - chrono::Duration::days(1),
                 expires_at,
                 consumed_at,
+                dpop_jkt: None,
             };
 
         assert_eq!(

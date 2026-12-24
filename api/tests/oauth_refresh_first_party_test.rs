@@ -186,7 +186,7 @@ async fn seed_authorization(pool: &PgPool, is_first_party: bool) -> SeededAuthor
 
     let refresh_token = format!("refresh-token-{}", Uuid::new_v4());
     RefreshTokenRepository::new(pool.clone())
-        .create(&refresh_token, authorization_id, TENANT_ID)
+        .create(&refresh_token, authorization_id, TENANT_ID, None)
         .await
         .expect("Failed to create refresh token");
 
@@ -349,6 +349,7 @@ fn build_oauth_app(pool: PgPool) -> Router {
                         create_test_tenant(),
                         State(auth_state),
                         axum::Extension(common::test_email_sender()),
+                        keycast_api::ucan_auth::TokenProof::default(),
                         TokenRequestBody(req),
                     )
                     .await

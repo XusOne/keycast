@@ -14,6 +14,7 @@ use base64::prelude::*;
 use chrono::{DateTime, Utc};
 use keycast_core::creator_binding::MAX_CREATOR_BINDING_PAYLOAD_BYTES;
 use keycast_core::metrics::{SignatureOutcome, METRICS};
+use keycast_core::oauth_dpop::DpopBinding;
 use keycast_core::repositories::{
     OAuthAuthorizationRepository, PersonalKeysRepository, PolicyRepository, UserRepository,
 };
@@ -1473,21 +1474,13 @@ async fn load_handler_on_demand(
 /// Construct the absolute htu (HTTP Target URI) from request headers per RFC 9449.
 /// Uses x-forwarded-proto for scheme and Host header for host.
 fn construct_htu(headers: &HeaderMap) -> String {
-    let scheme = headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    let host = headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    format!("{}://{}/api/nostr", scheme, host)
+    crate::ucan_auth::request_url(headers, "/api/nostr")
 }
 
 /// Compute BLAKE3 hash of token for cache lookup
 /// BLAKE3 is ~500ns for 500-byte token vs ~1-2ms for Schnorr verification (2000-4000x faster)
 fn compute_token_cache_key(auth_header: &str) -> Option<CacheKey> {
-    let token = auth_header.strip_prefix("Bearer ")?;
+    let token = crate::ucan_auth::token_from_authorization(auth_header)?;
     Some(*blake3::hash(token.as_bytes()).as_bytes())
 }
 
@@ -1722,6 +1715,13 @@ async fn get_handler(
                 return Err(map_dpop_error_to_rpc_error(e, "cache miss"));
             }
         }
+    }
+
+    if DpopBinding::from_env()
+        .unbound_grant_refused(bunker_pubkey.is_some(), dpop_cnf_jkt.as_deref())
+    {
+        tracing::warn!("RPC: Grant token without a DPoP key refused (OAUTH_DPOP=required)");
+        return Err(RpcError::Auth(AuthError::InvalidToken));
     }
 
     // Determine which authentication mode to use
@@ -2496,6 +2496,25 @@ mod tests {
     fn test_map_dpop_error_to_rpc_error_invalid_proof_is_auth_error() {
         let mapped = map_dpop_error_to_rpc_error(anyhow::anyhow!("invalid dpop proof"), "test");
         assert!(matches!(mapped, RpcError::Auth(AuthError::InvalidToken)));
+    }
+
+    #[test]
+    fn only_required_refuses_a_grant_token_without_a_key() {
+        for setting in [DpopBinding::Off, DpopBinding::On] {
+            assert!(!setting.unbound_grant_refused(true, None));
+        }
+        assert!(DpopBinding::Required.unbound_grant_refused(true, None));
+        assert!(!DpopBinding::Required.unbound_grant_refused(true, Some("key")));
+        // not a grant's token: a preloaded account's, for instance
+        assert!(!DpopBinding::Required.unbound_grant_refused(false, None));
+    }
+
+    #[test]
+    fn both_authorization_schemes_name_the_same_cached_token() {
+        let bearer = compute_token_cache_key("Bearer abc");
+        assert!(bearer.is_some());
+        assert_eq!(bearer, compute_token_cache_key("DPoP abc"));
+        assert_eq!(compute_token_cache_key("Basic abc"), None);
     }
 
     #[tokio::test]

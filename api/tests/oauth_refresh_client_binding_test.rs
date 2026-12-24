@@ -158,7 +158,7 @@ async fn seed_authorization_with_refresh_token(pool: &PgPool) -> (String, String
 
     let refresh_token = format!("refresh-token-{}", Uuid::new_v4());
     RefreshTokenRepository::new(pool.clone())
-        .create(&refresh_token, authorization_id, TENANT_ID)
+        .create(&refresh_token, authorization_id, TENANT_ID, None)
         .await
         .expect("Should insert refresh token");
 
@@ -185,6 +185,7 @@ async fn refresh_for_tenant(
         test_tenant_with_id(tenant_id),
         State(auth_state),
         axum::Extension(common::test_email_sender()),
+        keycast_api::ucan_auth::TokenProof::default(),
         oauth::TokenRequestBody(oauth::TokenRequest {
             grant_type: Some("refresh_token".to_string()),
             code: None,
@@ -430,6 +431,7 @@ async fn challenge_authorization_code_exchange_rejects_invalid_permission_displa
             test_tenant_with_id(1),
             State(state),
             axum::Extension(common::test_email_sender()),
+            keycast_api::ucan_auth::TokenProof::default(),
             oauth::TokenRequestBody(oauth::TokenRequest {
                 grant_type: Some("authorization_code".into()),
                 code: Some(code),

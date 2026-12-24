@@ -1046,9 +1046,17 @@ async fn cache_control_middleware(request: Request<Body>, next: Next) -> Respons
 /// The scope an OAuth request without one gets (`OAUTH_DEFAULT_SCOPE`): refuse a malformed
 /// value at start rather than fall back to granting nothing at request time. Kept apart from
 /// `validate_environment`, which the image acceptance contract compiles on its own.
+/// `OAUTH_DPOP` is held to its three values the same way.
 fn validate_oauth_settings() -> Result<(), String> {
     keycast_core::oauth_default_scope::DefaultScope::parse(
         env::var(keycast_core::oauth_default_scope::OAUTH_DEFAULT_SCOPE_ENV)
+            .ok()
+            .as_deref(),
+    )
+    .map(|_| ())
+    .map_err(|e| e.to_string())?;
+    keycast_core::oauth_dpop::DpopBinding::parse(
+        env::var(keycast_core::oauth_dpop::OAUTH_DPOP_ENV)
             .ok()
             .as_deref(),
     )
@@ -1641,6 +1649,7 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
             axum::http::header::AUTHORIZATION,
+            axum::http::HeaderName::from_static("dpop"),
         ])
         .expose_headers([axum::http::header::RETRY_AFTER])
         .allow_credentials(true)
@@ -1652,6 +1661,7 @@ async fn async_main(worker_threads: usize) -> Result<(), Box<dyn std::error::Err
         .allow_headers([
             axum::http::header::CONTENT_TYPE,
             axum::http::header::AUTHORIZATION,
+            axum::http::HeaderName::from_static("dpop"),
         ])
         .expose_headers([axum::http::header::RETRY_AFTER])
         .allow_credentials(false)

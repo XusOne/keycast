@@ -258,6 +258,7 @@ Build with AWS support when using `KMS_PROVIDER=aws`: `cargo build --release --b
 | Variable | Default | Description |
 |----------|---------|-------------|
 | `OAUTH_DEFAULT_SCOPE` | `policy:full` | The policy an authorization request gets when it names no `scope`: `policy:<slug>`, or `none` to refuse such requests (`invalid_request`) so every app must name a policy. A malformed value stops the server at start |
+| `OAUTH_DPOP` | `off` | Bind a grant's tokens to the client's DPoP key ([RFC 9449](https://www.rfc-editor.org/rfc/rfc9449)). `off`: a proof sent to `POST /api/oauth/token` is ignored and tokens are bearer tokens. `on`: a request with a proof gets an access and a refresh token bound to its key (`"token_type": "DPoP"`), and one without gets bearer tokens as before. `required`: a request without a proof is refused, and so is a grant's token or refresh token that is not bound. See [docs/OAUTH_DPOP.md](docs/OAUTH_DPOP.md). Any other value stops the server at start |
 
 ### Signature audit
 
