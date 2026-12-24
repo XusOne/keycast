@@ -227,10 +227,11 @@ pub async fn oidc_callback(
         Ok(identity) => identity,
         Err(error) => {
             tracing::info!(error = %error, "OIDC sign-in refused by claims");
-            if let keycast_core::oidc_login::OidcClaimsError::OrgNotAllowed { org: Some(org) } =
-                &error
-            {
-                if let Some(link) = provider.settings().org_select_link(org) {
+            if matches!(
+                &error,
+                keycast_core::oidc_login::OidcClaimsError::OrgNotAllowed { .. }
+            ) {
+                if let Some(link) = provider.settings().org_select_link() {
                     return refused_with_org_select(&link);
                 }
             }

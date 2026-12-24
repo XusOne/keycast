@@ -161,16 +161,23 @@ impl OidcSettings {
         }))
     }
 
-    /// A link to the organization-selection page (`OIDC_ORG_SELECT_URL`) for a `org` that was
-    /// refused, or `None` when that page is not configured. The page is given the refused `org`,
-    /// this client's id and callback, so it can send the person back here once they choose an
-    /// organization this deployment accepts.
-    pub fn org_select_link(&self, org: &str) -> Option<String> {
+    /// A link to the organization-selection page (`OIDC_ORG_SELECT_URL`), or `None` when that page
+    /// is not configured. The page reads `org` as the organization the app needs, so the link
+    /// names the single accepted organization when there is exactly one, and names none when there
+    /// are several (the person then chooses on the page). It never names the refused organization:
+    /// the page would read that as the one already active and say nothing needs to change. This
+    /// client's id and callback are carried so the page can send the person back here.
+    pub fn org_select_link(&self) -> Option<String> {
         let mut url = url::Url::parse(self.org_select_url.as_ref()?).ok()?;
-        url.query_pairs_mut()
-            .append_pair("org", org)
-            .append_pair("client_id", &self.client_id)
-            .append_pair("redirect_uri", &self.redirect_uri);
+        {
+            let mut pairs = url.query_pairs_mut();
+            if let [only] = self.allowed_orgs.as_slice() {
+                pairs.append_pair("org", only);
+            }
+            pairs
+                .append_pair("client_id", &self.client_id)
+                .append_pair("redirect_uri", &self.redirect_uri);
+        }
         Some(url.into())
     }
 
@@ -250,7 +257,7 @@ pub enum OidcClaimsError {
     MissingSubject,
     #[error("the ID token lacks the required claim {0}")]
     MissingRequiredClaim(String),
-    #[error("the ID token names an organization this deployment does not accept")]
+    #[error("the ID token names an organization this deployment does not accept{}", org.as_deref().map(|o| format!(" ({o})")).unwrap_or_default())]
     OrgNotAllowed {
         /// The refused organization from the token's org claim, when it carried one.
         org: Option<String>,
@@ -423,23 +430,39 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(plain.org_select_url, None);
-        assert_eq!(plain.org_select_link("org-3"), None);
+        assert_eq!(plain.org_select_link(), None);
 
-        // Configured: the refused org, this client's id and callback are carried, encoded.
-        let s = settings(&[
+        // Configured, one accepted organization: the link names that organization (the one to
+        // switch to), with this client's id and callback, all encoded.
+        let one = settings(&[
             ("OIDC_ORG_CLAIM", "org"),
-            ("OIDC_ALLOWED_ORGS", "org-1"),
+            ("OIDC_ALLOWED_ORGS", "org 1"),
             ("OIDC_ORG_SELECT_URL", "https://accounts.example/orgs"),
             ("OIDC_CLIENT_ID", "keycast&app"),
             ("OIDC_REDIRECT_URI", "https://kc.example/api/oidc/callback"),
         ])
         .unwrap()
         .unwrap();
-        let link = s.org_select_link("org 3").unwrap();
         assert_eq!(
-            link,
-            "https://accounts.example/orgs?org=org+3&client_id=keycast%26app\
+            one.org_select_link().unwrap(),
+            "https://accounts.example/orgs?org=org+1&client_id=keycast%26app\
              &redirect_uri=https%3A%2F%2Fkc.example%2Fapi%2Foidc%2Fcallback"
+        );
+
+        // Configured, several accepted organizations: the link names none, so the page lets the
+        // person choose rather than pointing at one they are not in.
+        let many = settings(&[
+            ("OIDC_ORG_CLAIM", "org"),
+            ("OIDC_ALLOWED_ORGS", "org-1, org-2"),
+            ("OIDC_ORG_SELECT_URL", "https://accounts.example/orgs"),
+            ("OIDC_CLIENT_ID", "kc"),
+            ("OIDC_REDIRECT_URI", "https://kc.example/cb"),
+        ])
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            many.org_select_link().unwrap(),
+            "https://accounts.example/orgs?client_id=kc&redirect_uri=https%3A%2F%2Fkc.example%2Fcb"
         );
 
         // A non-URL value is refused at settings time.
