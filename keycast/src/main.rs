@@ -1229,6 +1229,19 @@ fn with_request_layers(app: Router) -> Router {
     .layer(middleware::from_fn(cache_control_middleware))
 }
 
+/// The request URI as it should appear in the request log. On paths whose query can carry a
+/// single-use secret the query is dropped and only the path is logged: the device and phone
+/// verification codes, and the OIDC sign-in `code` returned to the callback. Every other path
+/// logs its path and query.
+fn logged_request_uri(uri: &axum::http::Uri) -> &str {
+    match uri.path() {
+        "/device" | "/login" | "/api/oidc/callback" => uri.path(),
+        _ => uri
+            .path_and_query()
+            .map_or(uri.path(), |value| value.as_str()),
+    }
+}
+
 fn request_span(request: &Request<Body>) -> tracing::Span {
     let trace_id = keycast_api::api::http::auth_observability::request_context(request)
         .map(|context| context.request_id.clone())
@@ -1237,14 +1250,7 @@ fn request_span(request: &Request<Body>) -> tracing::Span {
         })
         .unwrap_or_else(|| "missing-request-id".to_string());
 
-    // Device codes can appear in the verification and phone login URLs.
-    let request_uri = request.uri();
-    let uri = match request_uri.path() {
-        "/device" | "/login" => request_uri.path(),
-        _ => request_uri
-            .path_and_query()
-            .map_or(request_uri.path(), |value| value.as_str()),
-    };
+    let uri = logged_request_uri(request.uri());
     tracing::span!(
         Level::INFO,
         "request",
@@ -2154,6 +2160,26 @@ mod tests {
     use keycast_api::api::http::auth_observability::request_id_middleware;
     use serial_test::serial;
     use tower::ServiceExt;
+
+    #[test]
+    fn logged_request_uri_drops_the_query_on_secret_bearing_paths() {
+        let logged =
+            |s: &str| logged_request_uri(&s.parse::<axum::http::Uri>().unwrap()).to_string();
+        // The OIDC callback carries the single-use sign-in code in its query.
+        assert_eq!(
+            logged("/api/oidc/callback?code=s3cr3t&state=abc"),
+            "/api/oidc/callback"
+        );
+        // Device and phone verification codes are already redacted.
+        assert_eq!(logged("/device?user_code=ABCD-EFGH"), "/device");
+        assert_eq!(logged("/login?token=xyz"), "/login");
+        // Ordinary paths keep their query for debugging.
+        assert_eq!(
+            logged("/api/user/account?foo=bar"),
+            "/api/user/account?foo=bar"
+        );
+        assert_eq!(logged("/health"), "/health");
+    }
 
     fn set_minimal_valid_environment() {
         std::env::set_var(
