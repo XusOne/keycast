@@ -291,6 +291,7 @@ Off unless `OIDC_ISSUER` is set. Then `GET /api/oidc/login?return_to=/path` send
 | `OIDC_RECORDED_CLAIMS` | *(none)* | Comma-separated claims kept on the identity (`user_identities.claims`) at each sign-in |
 | `OIDC_ORG_CLAIM` | *(none)* | A claim naming the person's organization; when set, the sign-in is refused unless its value is in `OIDC_ALLOWED_ORGS`. The session carries the organization and every grant approved with it records it (`oauth_authorizations.org`), so one tenant can serve several organizations and a [service revocation](docs/SERVICE_GRANT_REVOCATION.md) can end one organization's grants only. An app approved in one organization asks again in another |
 | `OIDC_ALLOWED_ORGS` | *(none)* | Comma-separated organizations accepted; required when `OIDC_ORG_CLAIM` is set |
+| `OIDC_ORG_SELECT_URL` | *(none)* | A page where a person can switch to an accepted organization. When set and a sign-in is refused because its organization is not in `OIDC_ALLOWED_ORGS`, the refusal links here, carrying `client_id`, `redirect_uri` and — when exactly one organization is accepted — that organization as `org`. Off when unset: the refusal is a plain page |
 | `OIDC_DISPLAY_NAME` | `Single sign-on` | Name for the sign-in button |
 
 ### Grant policies
