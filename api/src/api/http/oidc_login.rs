@@ -4,7 +4,7 @@
 use axum::{
     extract::{Query, State},
     http::{header::SET_COOKIE, HeaderMap, StatusCode},
-    response::{AppendHeaders, IntoResponse, Redirect, Response},
+    response::{AppendHeaders, Html, IntoResponse, Redirect, Response},
     Extension,
 };
 use base64::Engine;
@@ -128,6 +128,26 @@ fn failure(status: StatusCode, message: &'static str) -> Response {
         .into_response()
 }
 
+/// The 403 page shown when the token names an organization this deployment does not accept and
+/// `OIDC_ORG_SELECT_URL` is configured: it offers a link to that page so the person can pick an
+/// accepted organization and return. Sign-in stays refused (403) until they do.
+fn refused_with_org_select(link: &str) -> Response {
+    let href = super::html_safety::escape_attr(link);
+    let body = format!(
+        "<!doctype html><html lang=\"en\"><head><meta charset=\"utf-8\">\
+         <meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\
+         <title>Sign-in was refused</title></head><body>\
+         <p>Sign-in was refused: your account is not in an organization this app accepts.</p>\
+         <p><a href=\"{href}\">Choose an organization</a></p></body></html>"
+    );
+    (
+        StatusCode::FORBIDDEN,
+        AppendHeaders([(SET_COOKIE, clear_flow_cookie())]),
+        Html(body),
+    )
+        .into_response()
+}
+
 #[derive(Debug, Deserialize)]
 pub struct LoginQuery {
     pub return_to: Option<String>,
@@ -207,6 +227,13 @@ pub async fn oidc_callback(
         Ok(identity) => identity,
         Err(error) => {
             tracing::info!(error = %error, "OIDC sign-in refused by claims");
+            if let keycast_core::oidc_login::OidcClaimsError::OrgNotAllowed { org: Some(org) } =
+                &error
+            {
+                if let Some(link) = provider.settings().org_select_link(org) {
+                    return refused_with_org_select(&link);
+                }
+            }
             return failure(StatusCode::FORBIDDEN, "Sign-in was refused.");
         }
     };
@@ -278,6 +305,31 @@ pub async fn oidc_callback(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn refused_org_page_is_403_and_links_to_the_configured_page() {
+        let link = "https://accounts.example/orgs?org=org+3&client_id=kc\
+                    &redirect_uri=https%3A%2F%2Fkc.example%2Fcb";
+        let res = refused_with_org_select(link);
+        assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        // The in-flight sign-in cookie is cleared.
+        assert!(res
+            .headers()
+            .get_all(SET_COOKIE)
+            .iter()
+            .any(|v| v.to_str().unwrap().contains("Max-Age=0")));
+        let body = axum::body::to_bytes(res.into_body(), 10_000).await.unwrap();
+        let body = String::from_utf8(body.to_vec()).unwrap();
+        // The link is carried in the href with `&` escaped for the attribute context.
+        assert!(
+            body.contains(
+                "href=\"https://accounts.example/orgs?org=org+3&amp;client_id=kc\
+                 &amp;redirect_uri=https%3A%2F%2Fkc.example%2Fcb\""
+            ),
+            "{body}"
+        );
+        assert!(body.contains("Choose an organization"));
+    }
 
     #[test]
     fn return_paths_stay_on_this_site() {
