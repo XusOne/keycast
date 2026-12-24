@@ -12,6 +12,8 @@ use crate::types::refresh_token::{hash_refresh_token, RefreshToken, REFRESH_TOKE
 #[derive(Debug, Clone, PartialEq, Eq, sqlx::FromRow)]
 pub struct RefreshTokenBinding {
     pub client_id: Option<String>,
+    /// Thumbprint of the DPoP key the token is bound to, if any.
+    pub dpop_jkt: Option<String>,
 }
 
 /// Repository for OAuth refresh token operations.
@@ -36,6 +38,7 @@ impl RefreshTokenRepository {
         token: &str,
         authorization_id: i32,
         tenant_id: i64,
+        dpop_jkt: Option<&str>,
     ) -> Result<RefreshToken, RepositoryError> {
         let token_hash = hash_refresh_token(token);
         let now = Utc::now();
@@ -43,8 +46,8 @@ impl RefreshTokenRepository {
 
         sqlx::query_as::<_, RefreshToken>(
             "INSERT INTO oauth_refresh_tokens
-             (token_hash, authorization_id, tenant_id, created_at, expires_at)
-             VALUES ($1, $2, $3, $4, $5)
+             (token_hash, authorization_id, tenant_id, created_at, expires_at, dpop_jkt)
+             VALUES ($1, $2, $3, $4, $5, $6)
              RETURNING *",
         )
         .bind(&token_hash)
@@ -52,6 +55,7 @@ impl RefreshTokenRepository {
         .bind(tenant_id)
         .bind(now)
         .bind(expires_at)
+        .bind(dpop_jkt)
         .fetch_one(&self.pool)
         .await
         .map_err(Into::into)
@@ -102,7 +106,7 @@ impl RefreshTokenRepository {
         token_hash: &str,
     ) -> Result<Option<RefreshToken>, RepositoryError> {
         sqlx::query_as::<_, RefreshToken>(
-            "SELECT id, token_hash, authorization_id, tenant_id, created_at, expires_at, consumed_at
+            "SELECT id, token_hash, authorization_id, tenant_id, created_at, expires_at, consumed_at, dpop_jkt
              FROM oauth_refresh_tokens
              WHERE token_hash = $1",
         )
@@ -128,7 +132,7 @@ impl RefreshTokenRepository {
         tenant_id: i64,
     ) -> Result<Option<RefreshTokenBinding>, RepositoryError> {
         sqlx::query_as::<_, RefreshTokenBinding>(
-            "SELECT oa.client_id
+            "SELECT oa.client_id, rt.dpop_jkt
              FROM oauth_refresh_tokens AS rt
              JOIN oauth_authorizations AS oa
                ON oa.id = rt.authorization_id
@@ -256,7 +260,7 @@ mod integration_tests {
 
         let raw_token = generate_refresh_token();
         let token_hash = hash_refresh_token(&raw_token);
-        repo.create(&raw_token, authorization_id, 1)
+        repo.create(&raw_token, authorization_id, 1, None)
             .await
             .expect("create refresh token");
 
@@ -339,7 +343,7 @@ mod integration_tests {
 
         let raw_token = generate_refresh_token();
         let token_hash = hash_refresh_token(&raw_token);
-        repo.create(&raw_token, authorization_id, 1)
+        repo.create(&raw_token, authorization_id, 1, None)
             .await
             .expect("create refresh token");
 
@@ -349,6 +353,7 @@ mod integration_tests {
                 .expect("binding lookup should execute"),
             Some(RefreshTokenBinding {
                 client_id: Some("stored-client".to_string()),
+                dpop_jkt: None,
             })
         );
         assert!(repo

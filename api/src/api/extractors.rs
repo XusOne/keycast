@@ -1,6 +1,10 @@
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::{async_trait, extract::FromRequestParts, http::request::Parts};
+use axum::{
+    async_trait,
+    extract::{FromRequestParts, OriginalUri},
+    http::request::Parts,
+};
 
 /// UCAN authentication extractor - extracts user pubkey from UCAN token
 /// Accepts Bearer token or keycast_session cookie
@@ -63,18 +67,12 @@ async fn enforce_dpop_if_bound(parts: &Parts, ucan: &ucan::Ucan) -> Result<(), A
     }
 
     let method = parts.method.as_str();
-    let scheme = parts
-        .headers
-        .get("x-forwarded-proto")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("http");
-    let host = parts
-        .headers
-        .get("host")
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("localhost");
-    let path = parts.uri.path();
-    let htu = format!("{}://{}{}", scheme, host, path);
+    // The path the client asked for: a nested router sees its own part of it only.
+    let path = parts
+        .extensions
+        .get::<OriginalUri>()
+        .map_or(parts.uri.path(), |original| original.0.path());
+    let htu = crate::ucan_auth::request_url(&parts.headers, path);
 
     crate::ucan_auth::enforce_dpop_binding(&parts.headers, ucan, method, &htu)
         .await
@@ -143,7 +141,7 @@ where
         // Try 1: UCAN Bearer Token
         if let Some(auth_header) = parts.headers.get("Authorization") {
             if let Ok(auth_str) = auth_header.to_str() {
-                if auth_str.starts_with("Bearer ") {
+                if crate::ucan_auth::token_from_authorization(auth_str).is_some() {
                     let (pubkey, _redirect_origin, _bunker_pubkey, ucan) =
                         crate::ucan_auth::validate_ucan_token(auth_str, tenant_id)
                             .await

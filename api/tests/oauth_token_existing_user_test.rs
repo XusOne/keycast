@@ -192,6 +192,7 @@ async fn oauth_token_exchanges_plain_existing_user_code() {
         create_test_tenant(),
         State(auth_state.clone()),
         axum::Extension(common::test_email_sender()),
+        keycast_api::ucan_auth::TokenProof::default(),
         TokenRequestBody(TokenRequest {
             grant_type: Some("authorization_code".to_string()),
             code: Some(code.clone()),
@@ -214,6 +215,7 @@ async fn oauth_token_exchanges_plain_existing_user_code() {
         create_test_tenant(),
         State(auth_state),
         axum::Extension(common::test_email_sender()),
+        keycast_api::ucan_auth::TokenProof::default(),
         TokenRequestBody(TokenRequest {
             grant_type: Some("authorization_code".to_string()),
             code: Some(code.clone()),
@@ -329,6 +331,7 @@ async fn oauth_token_issuance_failure_leaves_pending_registration_rearmable() {
         create_test_tenant(),
         State(auth_state),
         axum::Extension(common::test_email_sender()),
+        keycast_api::ucan_auth::TokenProof::default(),
         TokenRequestBody(TokenRequest {
             grant_type: Some("authorization_code".to_string()),
             code: Some(exchange_code.clone()),

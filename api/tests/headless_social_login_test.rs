@@ -580,6 +580,7 @@ async fn new_google_user_gets_an_account_and_a_code_that_exchanges() {
         tenant(),
         State(ctx.auth_state.clone()),
         Extension(common::test_email_sender()),
+        keycast_api::ucan_auth::TokenProof::default(),
         TokenRequestBody(TokenRequest {
             grant_type: Some("authorization_code".to_string()),
             code: Some(body["code"].as_str().unwrap().to_string()),

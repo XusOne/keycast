@@ -337,6 +337,37 @@ pub async fn generate_server_signed_ucan(
     admin_role: Option<&str>,
     status: Option<&keycast_core::types::user::UserStatus>,
 ) -> Result<String, AuthError> {
+    generate_bound_server_ucan(
+        user_pubkey,
+        tenant_id,
+        email,
+        redirect_origin,
+        bunker_pubkey,
+        server_keys,
+        is_first_party,
+        admin_role,
+        status,
+        None,
+    )
+    .await
+}
+
+/// [`generate_server_signed_ucan`], bound to the DPoP key with this thumbprint when there is one:
+/// the token's `cnf.jkt` (RFC 9449 §6.1), which every route that takes the token then holds the
+/// request to.
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn generate_bound_server_ucan(
+    user_pubkey: &nostr_sdk::PublicKey,
+    tenant_id: i64,
+    email: &str,
+    redirect_origin: &str,
+    bunker_pubkey: Option<&str>,
+    server_keys: &Keys,
+    is_first_party: bool,
+    admin_role: Option<&str>,
+    status: Option<&keycast_core::types::user::UserStatus>,
+    dpop_jkt: Option<&str>,
+) -> Result<String, AuthError> {
     use serde_json::json;
 
     let mut facts = json!({
@@ -357,6 +388,9 @@ pub async fn generate_server_signed_ucan(
         if !s.is_active() {
             facts["account_status"] = json!(s.as_str());
         }
+    }
+    if let Some(jkt) = dpop_jkt {
+        facts["cnf"] = json!({ "jkt": jkt });
     }
 
     sign_server_ucan(

@@ -61,14 +61,21 @@ pub(crate) async fn validate_device_ucan(
     Ok((pubkey, uuid::Uuid::parse_str(session)?.to_string()))
 }
 
+/// The access token in an `Authorization` value: `Bearer <token>`, or `DPoP <token>` (RFC 9449
+/// §7.1). The scheme proves nothing by itself; a token's own `cnf.jkt` decides whether it needs a
+/// proof.
+pub fn token_from_authorization(auth_header: &str) -> Option<&str> {
+    auth_header
+        .strip_prefix("Bearer ")
+        .or_else(|| auth_header.strip_prefix("DPoP "))
+}
+
 async fn validate_ucan_token_for_purpose(
     auth_header: &str,
     expected_tenant_id: i64,
     device_only: bool,
 ) -> Result<(String, String, Option<String>, Ucan)> {
-    // Extract token from "Bearer <token>"
-    let token = auth_header
-        .strip_prefix("Bearer ")
+    let token = token_from_authorization(auth_header)
         .ok_or_else(|| anyhow!("Invalid Authorization header format"))?;
 
     // Decode UCAN from token string (does not verify signature)

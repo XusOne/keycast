@@ -153,6 +153,7 @@ async fn exchange(pool: &PgPool, code: &str, verifier: &str) -> Response {
         test_tenant(),
         State(auth_state),
         axum::Extension(common::test_email_sender()),
+        keycast_api::ucan_auth::TokenProof::default(),
         oauth::TokenRequestBody(oauth::TokenRequest {
             grant_type: Some("authorization_code".to_string()),
             code: Some(code.to_string()),

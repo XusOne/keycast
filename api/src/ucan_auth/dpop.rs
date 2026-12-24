@@ -435,6 +435,24 @@ pub fn jkt_log_prefix(jkt: &str) -> &str {
         .map_or(jkt, |(end, _)| &jkt[..end])
 }
 
+/// The URL a proof's `htu` must name (RFC 9449 §4.3): the request's scheme and host as the client
+/// saw them, and its path without the query.
+pub fn request_url(headers: &HeaderMap, path: &str) -> String {
+    let header = |name: &str, default: &'static str| {
+        headers
+            .get(name)
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or(default)
+            .to_string()
+    };
+    format!(
+        "{}://{}{}",
+        header("x-forwarded-proto", "http"),
+        header("host", "localhost"),
+        path
+    )
+}
+
 /// Extract `cnf.jkt` (JWK thumbprint) from UCAN facts if present
 pub fn extract_cnf_jkt_from_ucan(ucan: &ucan::Ucan) -> Option<String> {
     ucan.facts().iter().find_map(|fact| {

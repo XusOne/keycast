@@ -16,6 +16,8 @@ pub struct RefreshToken {
     pub created_at: DateTime<Utc>,
     pub expires_at: DateTime<Utc>,
     pub consumed_at: Option<DateTime<Utc>>,
+    /// Thumbprint of the DPoP key the token is bound to, if any.
+    pub dpop_jkt: Option<String>,
 }
 
 /// Generate a cryptographically random refresh token (256 bits / 64 hex chars)
