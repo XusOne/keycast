@@ -168,7 +168,10 @@ pub fn api_routes(
         .route("/oauth/connect", post(oauth::connect_post))
         .layer(axum::Extension(social_providers.clone()))
         .layer(public_cors.clone())
-        .with_state(auth_state.clone());
+        .with_state(auth_state.clone())
+        .layer(axum::middleware::from_fn(
+            super::dpop_mw::enforce_access_token_binding,
+        ));
 
     let atproto_oauth_routes = Router::new()
         .route("/atproto/oauth/par", post(atproto_oauth::par))

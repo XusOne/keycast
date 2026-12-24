@@ -14,6 +14,12 @@
 //! enforce, and a DPoP proof may be verified — and spent against the replay cache — only once per
 //! request. A new sub-router of token routes should add this layer.
 //!
+//! This layer covers the **`Authorization` header** path only. The cookie path is held in one
+//! place too, but a different one: [`crate::api::http::auth::extract_ucan_from_cookie`] drops a
+//! key-bound token, so no cookie reader — these routes, the `UcanAuth` extractor or the OAuth
+//! session routes — ever accepts a bound token as a session, and this layer does not need to look
+//! at the cookie.
+//!
 //! While `OAUTH_DPOP` is off no token carries `cnf.jkt`, so nothing here fires and behaviour is
 //! unchanged.
 
@@ -25,16 +31,6 @@ use axum::{
     Json,
 };
 use keycast_core::oauth_dpop::DpopBinding;
-
-use super::auth::extract_ucan_from_cookie;
-
-/// Where the request carried its token.
-enum TokenSource {
-    /// `Authorization: Bearer <token>` or `Authorization: DPoP <token>`.
-    Header,
-    /// The `keycast_session` cookie.
-    Cookie,
-}
 
 fn refused(status: StatusCode, message: &str) -> Response {
     (status, Json(serde_json::json!({ "error": message }))).into_response()
@@ -56,21 +52,16 @@ pub async fn enforce_access_token_binding(request: Request, next: Next) -> Respo
 async fn enforce(parts: &Parts) -> Result<(), Response> {
     let headers = &parts.headers;
 
-    // Find the token and where it came from. A request with no token, or an `Authorization` that
-    // is not a `Bearer`/`DPoP` UCAN (a service token, say), has nothing to bind here: leave it to
-    // the handler's own auth.
-    let (token, source) = if let Some(value) = headers
+    // The access token in the `Authorization` header, under `Bearer` or `DPoP` (RFC 9449 §7.1).
+    // A request with no such header, or one whose scheme is neither (a service token, say), has
+    // no header token to bind here; its cookie, if any, is handled by the cookie reader.
+    let token = match headers
         .get(AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
+        .and_then(crate::ucan_auth::token_from_authorization)
     {
-        match crate::ucan_auth::token_from_authorization(value) {
-            Some(token) => (token.to_string(), TokenSource::Header),
-            None => return Ok(()),
-        }
-    } else if let Some(token) = extract_ucan_from_cookie(headers) {
-        (token, TokenSource::Cookie)
-    } else {
-        return Ok(());
+        Some(token) => token.to_string(),
+        None => return Ok(()),
     };
 
     // Decode the UCAN without verifying its signature; the handler verifies it. A token that does
@@ -81,19 +72,6 @@ async fn enforce(parts: &Parts) -> Result<(), Response> {
     };
 
     let cnf_jkt = crate::ucan_auth::extract_cnf_jkt_from_ucan(&ucan);
-
-    // A key-bound token is an access token, not a session: it must not ride in the session cookie.
-    // An unbound cookie session is unchanged.
-    if let TokenSource::Cookie = source {
-        if cnf_jkt.is_some() {
-            tracing::warn!("Refused a DPoP-bound token presented as a session cookie");
-            return Err(refused(
-                StatusCode::UNAUTHORIZED,
-                "a key-bound token cannot be used as a session",
-            ));
-        }
-        return Ok(());
-    }
 
     // Under `required`, a grant token must be bound; one issued before the setting was turned on
     // carries no key and is refused, as it is at `/api/nostr`.
@@ -335,29 +313,27 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_bound_token_in_the_session_cookie_is_refused() {
-        let token = bound_token(&thumbprint(&SigningKey::random(&mut OsRng))).await;
+    async fn a_service_token_that_is_not_a_ucan_passes() {
         let request = post_sign()
-            .header("Cookie", format!("keycast_session={token}"))
-            .body(Body::empty())
-            .unwrap();
-        assert_eq!(status(request).await, StatusCode::UNAUTHORIZED);
-    }
-
-    #[tokio::test]
-    async fn an_unbound_session_cookie_passes() {
-        let token = ucan_token(None).await;
-        let request = post_sign()
-            .header("Cookie", format!("keycast_session={token}"))
+            .header("Authorization", "Bearer not-a-ucan-token")
             .body(Body::empty())
             .unwrap();
         assert_eq!(status(request).await, StatusCode::OK);
     }
 
     #[tokio::test]
-    async fn a_service_token_that_is_not_a_ucan_passes() {
+    async fn a_non_token_authorization_scheme_is_left_to_the_handler() {
+        // The cookie path (including a bound token in the cookie) is the cookie reader's job,
+        // not this layer's: a scheme that is neither Bearer nor DPoP carries nothing to bind here.
         let request = post_sign()
-            .header("Authorization", "Bearer not-a-ucan-token")
+            .header("Authorization", "Basic dXNlcjpwYXNz")
+            .header(
+                "Cookie",
+                format!(
+                    "keycast_session={}",
+                    bound_token(&thumbprint(&SigningKey::random(&mut OsRng))).await
+                ),
+            )
             .body(Body::empty())
             .unwrap();
         assert_eq!(status(request).await, StatusCode::OK);

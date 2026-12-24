@@ -1074,6 +1074,17 @@ pub(crate) fn extract_ucan_from_cookie(headers: &HeaderMap) -> Option<String> {
     for cookie in cookie_header.split(';') {
         let cookie = cookie.trim();
         if let Some(token) = cookie.strip_prefix("keycast_session=") {
+            // A key-bound access token is not a session. Report no session cookie so a bound
+            // token cannot stand in for one on any cookie path (its DPoP proof is never sent with
+            // a cookie, so it could never be held to its key here). Sessions are user-signed and
+            // carry no `cnf.jkt`, so this never drops a real session. This is the one place every
+            // cookie reader funnels through, so the rule holds for all of them at once.
+            if let Ok(ucan) = ucan::Ucan::try_from_token_string(token) {
+                if crate::ucan_auth::extract_cnf_jkt_from_ucan(&ucan).is_some() {
+                    tracing::warn!("Ignored a DPoP-bound token presented as a session cookie");
+                    return None;
+                }
+            }
             return Some(token.to_string());
         }
     }
@@ -6320,6 +6331,57 @@ mod tests {
             axum::http::StatusCode::SERVICE_UNAVAILABLE
         );
         assert_eq!(response.headers()["Retry-After"], "1");
+    }
+
+    #[tokio::test]
+    async fn extract_ucan_from_cookie_drops_a_key_bound_token() {
+        use super::extract_ucan_from_cookie;
+        use crate::ucan_auth::{nostr_pubkey_to_did, NostrKeyMaterial};
+        use axum::http::HeaderMap;
+        use nostr_sdk::Keys;
+        use ucan::builder::UcanBuilder;
+
+        async fn session_cookie(fact: Option<serde_json::Value>) -> String {
+            let keys = Keys::generate();
+            let did = nostr_pubkey_to_did(&keys.public_key());
+            let material = NostrKeyMaterial::from_keys(keys);
+            let mut builder = UcanBuilder::default()
+                .issued_by(&material)
+                .for_audience(&did)
+                .with_lifetime(3600);
+            if let Some(fact) = fact {
+                builder = builder.with_fact(fact);
+            }
+            builder
+                .build()
+                .unwrap()
+                .sign()
+                .await
+                .unwrap()
+                .encode()
+                .unwrap()
+        }
+
+        // An ordinary (unbound) session cookie is returned as before.
+        let unbound = session_cookie(None).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("keycast_session={unbound}").parse().unwrap(),
+        );
+        assert_eq!(
+            extract_ucan_from_cookie(&headers).as_deref(),
+            Some(unbound.as_str())
+        );
+
+        // A key-bound token in the cookie is dropped: an access token is not a session.
+        let bound = session_cookie(Some(serde_json::json!({ "cnf": { "jkt": "AAAA" } }))).await;
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "cookie",
+            format!("keycast_session={bound}").parse().unwrap(),
+        );
+        assert_eq!(extract_ucan_from_cookie(&headers), None);
     }
 
     #[tokio::test]

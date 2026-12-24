@@ -169,38 +169,30 @@ where
             }
         }
 
-        // Try 2: UCAN Cookie (cookies are not DPoP-bound, skip DPoP check)
-        if let Some(cookie_header) = parts.headers.get("Cookie") {
-            if let Ok(cookie_str) = cookie_header.to_str() {
-                for cookie in cookie_str.split(';') {
-                    let cookie = cookie.trim();
-                    if let Some(value) = cookie.strip_prefix("keycast_session=") {
-                        let (pubkey, _redirect_origin, _bunker_pubkey, ucan) =
-                            crate::ucan_auth::validate_ucan_token(
-                                &format!("Bearer {}", value),
-                                tenant_id,
-                            )
-                            .await
-                            .map_err(|e| {
-                                let msg = format!("Invalid UCAN cookie: {}", e);
-                                tracing::warn!("{} (path: {})", msg, path);
-                                AuthError {
-                                    status: StatusCode::UNAUTHORIZED,
-                                    message: msg,
-                                }
-                            })?;
+        // Try 2: UCAN session cookie. A session is not DPoP-bound, so no proof is checked here;
+        // but a key-bound access token is not a session, and `extract_ucan_from_cookie` drops one
+        // before it reaches this point, so a bound token cannot authenticate by cookie either.
+        if let Some(value) = crate::api::http::auth::extract_ucan_from_cookie(&parts.headers) {
+            let (pubkey, _redirect_origin, _bunker_pubkey, ucan) =
+                crate::ucan_auth::validate_ucan_token(&format!("Bearer {}", value), tenant_id)
+                    .await
+                    .map_err(|e| {
+                        let msg = format!("Invalid UCAN cookie: {}", e);
+                        tracing::warn!("{} (path: {})", msg, path);
+                        AuthError {
+                            status: StatusCode::UNAUTHORIZED,
+                            message: msg,
+                        }
+                    })?;
 
-                        let admin_role = extract_admin_role(&ucan);
+            let admin_role = extract_admin_role(&ucan);
 
-                        tracing::debug!(
-                            "UcanAuth: Authenticated via cookie for pubkey: {} (tenant: {})",
-                            pubkey,
-                            tenant_id
-                        );
-                        return Ok(UcanAuth { pubkey, admin_role });
-                    }
-                }
-            }
+            tracing::debug!(
+                "UcanAuth: Authenticated via cookie for pubkey: {} (tenant: {})",
+                pubkey,
+                tenant_id
+            );
+            return Ok(UcanAuth { pubkey, admin_role });
         }
 
         tracing::warn!("Missing authentication (path: {})", path);
