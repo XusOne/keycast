@@ -1235,7 +1235,20 @@ fn with_request_layers(app: Router) -> Router {
 /// logs its path and query.
 fn logged_request_uri(uri: &axum::http::Uri) -> &str {
     match uri.path() {
-        "/device" | "/login" | "/api/oidc/callback" => uri.path(),
+        // Paths whose query carries a single-use secret — a sign-in code, or an
+        // e-mail-verification, password-reset, e-mail-change or account-claim token — are
+        // logged without their query.
+        "/device"
+        | "/login"
+        | "/api/oidc/callback"
+        | "/verify-email"
+        | "/api/auth/verify-email"
+        | "/email-verification/continue"
+        | "/reset-password"
+        | "/confirm-email-change"
+        | "/cancel-email-change"
+        | "/api/claim"
+        | "/api/claim/confirm" => uri.path(),
         _ => uri
             .path_and_query()
             .map_or(uri.path(), |value| value.as_str()),
@@ -2173,6 +2186,29 @@ mod tests {
         // Device and phone verification codes are already redacted.
         assert_eq!(logged("/device?user_code=ABCD-EFGH"), "/device");
         assert_eq!(logged("/login?token=xyz"), "/login");
+        // The e-mail-verification and account-claim links carry a token in the query.
+        assert_eq!(logged("/verify-email?token=abc"), "/verify-email");
+        assert_eq!(
+            logged("/email-verification/continue?token=abc"),
+            "/email-verification/continue"
+        );
+        assert_eq!(logged("/api/claim?token=abc"), "/api/claim");
+        assert_eq!(logged("/api/claim/confirm?token=abc"), "/api/claim/confirm");
+        // Older verification links still point at the api route.
+        assert_eq!(
+            logged("/api/auth/verify-email?token=abc"),
+            "/api/auth/verify-email"
+        );
+        // The password-reset and e-mail-change links carry a token in the query.
+        assert_eq!(logged("/reset-password?token=abc"), "/reset-password");
+        assert_eq!(
+            logged("/confirm-email-change?token=abc"),
+            "/confirm-email-change"
+        );
+        assert_eq!(
+            logged("/cancel-email-change?token=abc"),
+            "/cancel-email-change"
+        );
         // Ordinary paths keep their query for debugging.
         assert_eq!(
             logged("/api/user/account?foo=bar"),
