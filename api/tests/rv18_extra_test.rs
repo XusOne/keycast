@@ -187,6 +187,14 @@ async fn rv18c_extra() {
                             "bound {src} token without a proof must mint no code at {route}"
                         );
                     }
+                    // Positive control: a valid unbound token does mint a code, so the bound
+                    // "no code" above is a real refusal, not a route that never mints one.
+                    ("/atproto/oauth/authorize", "UNBOUND") if credentialed => {
+                        assert!(
+                            has_code,
+                            "unbound {src} token should mint a code at {route}"
+                        );
+                    }
                     _ => {}
                 }
             }
