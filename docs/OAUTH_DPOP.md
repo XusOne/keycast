@@ -8,7 +8,7 @@ each use needs a fresh proof signed with that key.
 |---|---|---|---|
 | `off` (default) | the proof is ignored, bearer tokens | bearer tokens | work |
 | `on` | tokens bound to the proof's key | bearer tokens | work |
-| `required` | tokens bound to the proof's key | `400 invalid_dpop_proof` | refused: `401` at `/api/nostr`, `400 invalid_grant` for a refresh token |
+| `required` | tokens bound to the proof's key | `400 invalid_dpop_proof` | refused: `401` at `/api/nostr` and the other routes that sign or act for a grant, `400 invalid_grant` for a refresh token |
 
 ## What a client does
 
@@ -26,6 +26,11 @@ each use needs a fresh proof signed with that key.
 A proof is good for five minutes and for one use. Used proofs are remembered in Redis for all
 instances; while Redis does not answer, requests with a proof are refused with a 5xx
 (`DPOP_REPLAY_FAIL_OPEN`).
+
+The binding is held on every route that accepts the access token — the token endpoint, the refresh
+chain, `/api/nostr`, and the signing, profile, account, key and headless routes — not only at
+`/api/nostr`, so a bound token is useless without its key wherever it is sent. A bound token is an
+access token, not a session: presenting one in the `keycast_session` cookie is refused.
 
 ## Turning it on
 

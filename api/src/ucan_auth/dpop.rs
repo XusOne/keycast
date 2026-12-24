@@ -453,6 +453,16 @@ pub fn request_url(headers: &HeaderMap, path: &str) -> String {
     )
 }
 
+/// Whether the UCAN carries a `bunker_pubkey` fact, i.e. it is a grant's token that acts for one
+/// OAuth authorization. Session and preloaded-account tokens do not carry it.
+pub fn ucan_has_bunker_pubkey(ucan: &ucan::Ucan) -> bool {
+    ucan.facts().iter().any(|fact| {
+        fact.get("bunker_pubkey")
+            .and_then(|value| value.as_str())
+            .is_some()
+    })
+}
+
 /// Extract `cnf.jkt` (JWK thumbprint) from UCAN facts if present
 pub fn extract_cnf_jkt_from_ucan(ucan: &ucan::Ucan) -> Option<String> {
     ucan.facts().iter().find_map(|fact| {

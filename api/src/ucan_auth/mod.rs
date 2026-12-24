@@ -10,7 +10,7 @@ mod validation;
 pub use did::{did_to_nostr_pubkey, nostr_pubkey_to_did};
 pub use dpop::{
     enforce_dpop_binding, extract_cnf_jkt_from_ucan, is_replay_cache_unavailable_error,
-    jkt_log_prefix, request_url, verify_dpop_proof,
+    jkt_log_prefix, request_url, ucan_has_bunker_pubkey, verify_dpop_proof,
 };
 pub use key_material::{NostrKeyMaterial, NostrVerifyKeyMaterial};
 pub use token_proof::{TokenProof, TokenProofError};

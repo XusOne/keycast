@@ -970,14 +970,16 @@ pub(crate) async fn extract_user_for_authorization_management(
     headers: &HeaderMap,
     tenant_id: i64,
 ) -> Result<String, AuthError> {
-    let bearer = match headers.get("Authorization") {
+    // Accept either `Bearer <token>` or `DPoP <token>` (RFC 9449 §7.1); the scheme by itself
+    // proves nothing, and whether a proof is needed is decided by the token's own `cnf.jkt`.
+    let authorization = match headers.get("Authorization") {
         Some(value) => {
             let value = value.to_str().map_err(|_| AuthError::InvalidToken)?;
-            value.starts_with("Bearer ").then(|| value.to_string())
+            (value.starts_with("Bearer ") || value.starts_with("DPoP ")).then(|| value.to_string())
         }
         None => None,
     };
-    let auth_header = bearer
+    let auth_header = authorization
         .or_else(|| extract_ucan_from_cookie(headers).map(|token| format!("Bearer {}", token)))
         .ok_or(AuthError::MissingToken)?;
 
@@ -1020,11 +1022,12 @@ pub(crate) async fn extract_user_and_origin_from_token(
     headers: &HeaderMap,
     tenant_id: i64,
 ) -> Result<(String, String, Option<String>), AuthError> {
-    // Try Bearer token first
+    // Try the Authorization header first. Accept either `Bearer <token>` or `DPoP <token>`
+    // (RFC 9449 §7.1); the token's own `cnf.jkt` decides whether a proof is required.
     if let Some(auth_header) = headers.get("Authorization") {
         let auth_str = auth_header.to_str().map_err(|_| AuthError::InvalidToken)?;
 
-        if auth_str.starts_with("Bearer ") {
+        if auth_str.starts_with("Bearer ") || auth_str.starts_with("DPoP ") {
             // Validate UCAN token and extract user pubkey, redirect_origin, and bunker_pubkey
             return crate::ucan_auth::extract_user_from_ucan(headers, tenant_id)
                 .await

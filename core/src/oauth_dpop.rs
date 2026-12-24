@@ -44,6 +44,17 @@ impl DpopBinding {
             Self::parse(std::env::var(OAUTH_DPOP_ENV).ok().as_deref()).unwrap_or(Self::Required)
         })
     }
+
+    /// Whether a grant's token is refused because it is bound to no DPoP key.
+    ///
+    /// A grant token is one that acts for an OAuth authorization (`is_grant`). Under
+    /// [`Self::Required`] every grant token must be bound, so one that carries no `cnf.jkt` is
+    /// refused — this catches tokens issued before the setting was turned on. Under `off` and
+    /// `on` an unbound grant token is still accepted, and a token that is not a grant (a
+    /// preloaded account's, for instance) is never refused here.
+    pub fn unbound_grant_refused(self, is_grant: bool, cnf_jkt: Option<&str>) -> bool {
+        self == Self::Required && is_grant && cnf_jkt.is_none()
+    }
 }
 
 #[cfg(test)]

@@ -1477,12 +1477,6 @@ fn construct_htu(headers: &HeaderMap) -> String {
     crate::ucan_auth::request_url(headers, "/api/nostr")
 }
 
-/// Whether a grant's token is refused because it is bound to no DPoP key. That is so under
-/// `OAUTH_DPOP=required` only, for tokens issued before the setting was turned on.
-fn unbound_grant_refused(setting: DpopBinding, is_grant: bool, cnf_jkt: Option<&str>) -> bool {
-    setting == DpopBinding::Required && is_grant && cnf_jkt.is_none()
-}
-
 /// Compute BLAKE3 hash of token for cache lookup
 /// BLAKE3 is ~500ns for 500-byte token vs ~1-2ms for Schnorr verification (2000-4000x faster)
 fn compute_token_cache_key(auth_header: &str) -> Option<CacheKey> {
@@ -1723,11 +1717,9 @@ async fn get_handler(
         }
     }
 
-    if unbound_grant_refused(
-        DpopBinding::from_env(),
-        bunker_pubkey.is_some(),
-        dpop_cnf_jkt.as_deref(),
-    ) {
+    if DpopBinding::from_env()
+        .unbound_grant_refused(bunker_pubkey.is_some(), dpop_cnf_jkt.as_deref())
+    {
         tracing::warn!("RPC: Grant token without a DPoP key refused (OAUTH_DPOP=required)");
         return Err(RpcError::Auth(AuthError::InvalidToken));
     }
@@ -2509,16 +2501,12 @@ mod tests {
     #[test]
     fn only_required_refuses_a_grant_token_without_a_key() {
         for setting in [DpopBinding::Off, DpopBinding::On] {
-            assert!(!unbound_grant_refused(setting, true, None));
+            assert!(!setting.unbound_grant_refused(true, None));
         }
-        assert!(unbound_grant_refused(DpopBinding::Required, true, None));
-        assert!(!unbound_grant_refused(
-            DpopBinding::Required,
-            true,
-            Some("key")
-        ));
+        assert!(DpopBinding::Required.unbound_grant_refused(true, None));
+        assert!(!DpopBinding::Required.unbound_grant_refused(true, Some("key")));
         // not a grant's token: a preloaded account's, for instance
-        assert!(!unbound_grant_refused(DpopBinding::Required, false, None));
+        assert!(!DpopBinding::Required.unbound_grant_refused(false, None));
     }
 
     #[test]
