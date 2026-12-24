@@ -145,7 +145,11 @@ pub fn api_routes(
         .route("/auth/cancel-email-change", post(auth::cancel_email_change))
         .layer(axum::Extension(auth_state.state.bcrypt.clone()))
         .layer(axum::Extension(email_delivery.clone()))
-        .with_state(pool.clone());
+        .with_state(pool.clone())
+        // forgot-password and resend-verification read an optional Authorization token.
+        .layer(axum::middleware::from_fn(
+            super::dpop_mw::enforce_access_token_binding,
+        ));
 
     let password_reset_route = Router::new()
         .route("/auth/reset-password", post(auth::reset_password))
@@ -167,18 +171,23 @@ pub fn api_routes(
         .route("/oauth/poll", get(oauth::poll)) // iOS PWA polling endpoint
         .route("/oauth/connect", post(oauth::connect_post))
         .layer(axum::Extension(social_providers.clone()))
-        .layer(public_cors.clone())
         .with_state(auth_state.clone())
         .layer(axum::middleware::from_fn(
             super::dpop_mw::enforce_access_token_binding,
-        ));
+        ))
+        .layer(public_cors.clone());
 
     let atproto_oauth_routes = Router::new()
         .route("/atproto/oauth/par", post(atproto_oauth::par))
         .route("/atproto/oauth/authorize", get(atproto_oauth::authorize))
         .route("/atproto/oauth/token", post(atproto_oauth::token))
-        .layer(public_cors.clone())
-        .with_state(pool.clone());
+        .with_state(pool.clone())
+        // /atproto/oauth/authorize reads an Authorization token. CORS stays outside the binding
+        // layer so a refusal still carries Access-Control-Allow-Origin for a cross-origin client.
+        .layer(axum::middleware::from_fn(
+            super::dpop_mw::enforce_access_token_binding,
+        ))
+        .layer(public_cors.clone());
 
     // nostr-login connect routes (wildcard path to capture nostrconnect:// URI)
     let connect_routes = Router::new()
@@ -247,11 +256,11 @@ pub fn api_routes(
         .route("/user/change-email", post(auth::change_email))
         .layer(axum::Extension(auth_state.state.bcrypt.clone()))
         .layer(axum::Extension(email_delivery.clone()))
-        .layer(auth_cors.clone())
         .with_state(pool.clone())
         .layer(axum::middleware::from_fn(
             super::dpop_mw::enforce_access_token_binding,
-        ));
+        ))
+        .layer(auth_cors.clone());
 
     let internal_service_routes = Router::new()
         .route(
@@ -263,11 +272,11 @@ pub fn api_routes(
     // Profile update route needs auth_state for key access (divine-name-server NIP-98 auth)
     let profile_update_routes = Router::new()
         .route("/user/profile", post(auth::update_profile))
-        .layer(auth_cors.clone())
         .with_state(auth_state.clone())
         .layer(axum::middleware::from_fn(
             super::dpop_mw::enforce_access_token_binding,
-        ));
+        ))
+        .layer(auth_cors.clone());
 
     // Bunker routes (need AuthState for key_manager and auth_tx)
     let bunker_routes = Router::new()
@@ -277,11 +286,11 @@ pub fn api_routes(
             "/user/device-sessions/revoke",
             post(auth::revoke_device_session),
         )
-        .layer(auth_cors.clone())
         .with_state(auth_state.clone())
         .layer(axum::middleware::from_fn(
             super::dpop_mw::enforce_access_token_binding,
-        ));
+        ))
+        .layer(auth_cors.clone());
 
     // Account deletion - public CORS so third-party OAuth apps can delete accounts
     // Protected by Bearer token (UCAN), not cookies
@@ -295,20 +304,20 @@ pub fn api_routes(
     // Key export route (needs AuthState for key_manager)
     let key_export_routes = Router::new()
         .route("/user/export-key", post(auth::export_key))
-        .layer(auth_cors.clone())
         .with_state(auth_state.clone())
         .layer(axum::middleware::from_fn(
             super::dpop_mw::enforce_access_token_binding,
-        ));
+        ))
+        .layer(auth_cors.clone());
 
     // Change key route (needs AuthState for key_manager and auth_tx)
     let change_key_route = Router::new()
         .route("/user/change-key", post(auth::change_key))
-        .layer(auth_cors.clone())
         .with_state(auth_state.clone())
         .layer(axum::middleware::from_fn(
             super::dpop_mw::enforce_access_token_binding,
-        ));
+        ))
+        .layer(auth_cors.clone());
 
     // NIP-05 discovery route (public, no auth required)
     let discovery_route = Router::new()
